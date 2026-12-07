@@ -1062,6 +1062,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 return Ok(());
             }
         };
+        let grouping =
+            match resolve_priority_grouping(cmd.params.as_ref(), std::slice::from_ref(&order)) {
+                Ok(grouping) => grouping.unwrap_or_default(),
+                Err(e) => {
+                    self.emitter.emit_order_denied(
+                        &order,
+                        &OrderDeniedReason::ValidationFailed {
+                            detail: e.to_string(),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+            };
         let task_spawner = match self.pending_tasks.spawner() {
             Ok(spawner) => spawner,
             Err(e) => {
@@ -1144,7 +1158,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let action = HyperliquidExchangeAction::Order {
                 orders: vec![hyperliquid_order],
-                grouping: HyperliquidExchangeGrouping::Na,
+                grouping,
                 builder,
             };
             let rejection_route = PostRejectionRoute::new(
@@ -1200,6 +1214,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+
+        let priority = match resolve_priority_grouping(cmd.params.as_ref(), &orders) {
+            Ok(grouping) => grouping,
+            Err(e) => {
+                let reason = OrderDeniedReason::ValidationFailed {
+                    detail: e.to_string(),
+                }
+                .to_string();
+                for order in &orders {
+                    self.emitter.emit_order_denied(order, &reason);
+                }
+                return Ok(());
+            }
+        };
 
         let mut valid_orders = Vec::new();
         let mut hyperliquid_orders = Vec::new();
@@ -1280,7 +1308,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
         let denied_orders = valid_orders.clone();
 
-        let grouping = determine_order_list_grouping(&valid_orders);
+        let grouping = priority.unwrap_or_else(|| determine_order_list_grouping(&valid_orders));
         log::debug!("Order list grouping: {grouping:?}");
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
@@ -4279,6 +4307,57 @@ fn register_order_context_into(state: &WsDispatchState, order: &OrderAny) {
     state.mark_submission_pending(context.identity.client_order_id);
 }
 
+fn resolve_priority_grouping(
+    params: Option<&Params>,
+    orders: &[OrderAny],
+) -> anyhow::Result<Option<HyperliquidExchangeGrouping>> {
+    use crate::{
+        common::parse::time_in_force_to_hyperliquid_tif, http::models::HyperliquidExchangeTif,
+    };
+
+    let Some(value) = params.and_then(|params| params.get("priority_fee_rate")) else {
+        return Ok(None);
+    };
+    let rate = value.as_u64().or_else(|| {
+        value
+            .as_str()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))?
+            .parse()
+            .ok()
+    });
+    let Some(p @ 0..=100_000_000) = rate else {
+        anyhow::bail!("priority_fee_rate must be an integer between 0 and 100000000");
+    };
+    if p == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        determine_order_list_grouping(orders) == HyperliquidExchangeGrouping::Na,
+        "priority_fee_rate cannot be combined with TP/SL grouping"
+    );
+    let mut batch_tif = None;
+    for order in orders {
+        let tif = match order.order_type() {
+            OrderType::Market => HyperliquidExchangeTif::Ioc,
+            OrderType::Limit => {
+                time_in_force_to_hyperliquid_tif(order.time_in_force(), order.is_post_only())?
+            }
+            _ => anyhow::bail!("priority_fee_rate does not support trigger orders"),
+        };
+        anyhow::ensure!(
+            tif == HyperliquidExchangeTif::Ioc
+                || (tif == HyperliquidExchangeTif::Alo && !order.is_reduce_only()),
+            "priority_fee_rate requires IOC or non-reduce-only ALO orders"
+        );
+        anyhow::ensure!(
+            batch_tif.is_none_or(|previous| previous == tif),
+            "priority_fee_rate cannot mix IOC and ALO orders"
+        );
+        batch_tif = Some(tif);
+    }
+    Ok(Some(HyperliquidExchangeGrouping::Priority { p }))
+}
+
 fn order_normal_tpsl_submission(
     orders: Vec<OrderAny>,
     requests: Vec<HyperliquidExchangePlaceOrderRequest>,
@@ -5887,6 +5966,87 @@ mod tests {
             Default::default(),
             Default::default(),
         ))
+    }
+
+    #[test]
+    fn priority_fee_accepts_only_supported_batches_and_rates() {
+        let ioc = |id| {
+            let OrderAny::Limit(mut order) = limit_order(id, true, None, None, None) else {
+                unreachable!()
+            };
+            order.time_in_force = TimeInForce::Ioc;
+            OrderAny::Limit(order)
+        };
+        let alo = |reduce_only| {
+            let OrderAny::Limit(mut order) = limit_order("ALO", reduce_only, None, None, None)
+            else {
+                unreachable!()
+            };
+            order.is_post_only = true;
+            OrderAny::Limit(order)
+        };
+        let resolve = |value, orders: &[OrderAny]| {
+            let params = super::Params::new([("priority_fee_rate".to_string(), value)].into());
+            super::resolve_priority_grouping(Some(&params), orders)
+        };
+
+        for (value, fee) in [
+            (json!(1), 1),
+            (json!("40000"), 40000),
+            (json!(100000000), 100000000),
+        ] {
+            for orders in [vec![ioc("A"), ioc("B")], vec![alo(false)]] {
+                assert_eq!(
+                    resolve(value.clone(), &orders).unwrap(),
+                    Some(HyperliquidExchangeGrouping::Priority { p: fee })
+                );
+            }
+        }
+        for value in [
+            json!(null),
+            json!(false),
+            json!(0.5),
+            json!(-1),
+            json!(100000001),
+            json!("1e2"),
+            json!("+1"),
+        ] {
+            assert!(resolve(value, &[ioc("A")]).is_err());
+        }
+        for orders in [
+            vec![limit_order("GTC", false, None, None, None)],
+            vec![alo(true)],
+            vec![ioc("A"), alo(false)],
+            vec![stop_order("STOP", true, None, None, None)],
+            vec![
+                limit_order(
+                    "ENTRY",
+                    false,
+                    Some(ContingencyType::Oto),
+                    Some(vec!["STOP", "TAKE"]),
+                    None,
+                ),
+                stop_order(
+                    "STOP",
+                    true,
+                    Some(ContingencyType::Oco),
+                    Some(vec!["TAKE"]),
+                    Some("ENTRY"),
+                ),
+            ],
+            vec![
+                limit_order("A", true, Some(ContingencyType::Oco), Some(vec!["B"]), None),
+                limit_order("B", true, Some(ContingencyType::Oco), Some(vec!["A"]), None),
+            ],
+        ] {
+            assert!(resolve(json!(1), &orders).is_err());
+            assert_eq!(resolve(json!(0), &orders).unwrap(), None);
+            assert_eq!(resolve(json!("0"), &orders).unwrap(), None);
+            assert_eq!(
+                super::resolve_priority_grouping(None, &orders).unwrap(),
+                None
+            );
+        }
     }
 
     fn staged_child(id: &str, sibling_id: &str) -> StagedBracketChild {

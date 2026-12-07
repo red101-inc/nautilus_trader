@@ -10511,6 +10511,59 @@ async fn test_modify_order_quote_quantity_emits_denied() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn priority_fee_denies_bracket_and_posts_eligible_single_order() {
+    let state = TestServerState::default();
+    let last_action = state.last_exchange_action.clone();
+    let count = state.exchange_request_count.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let params = Params::new([("priority_fee_rate".to_string(), json!("40000"))].into());
+    let (mut bracket, parent, tp, sl) = add_normal_tpsl_bracket(&cache);
+    bracket.params = Some(params.clone());
+    client.submit_order_list(bracket).unwrap();
+    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    assert_eq!(denied.len(), 3);
+    assert_eq!(
+        denied.iter().map(|(id, _)| *id).collect::<AHashSet<_>>(),
+        AHashSet::from([parent, tp, sl])
+    );
+    assert!(
+        denied
+            .iter()
+            .all(|(_, reason)| reason.contains("TP/SL grouping"))
+    );
+    assert_eq!(*count.lock().await, 0);
+
+    let OrderAny::Limit(mut limit) = make_limit_order("O-PRIORITY") else {
+        unreachable!()
+    };
+    limit.time_in_force = TimeInForce::Ioc;
+    let order = OrderAny::Limit(limit);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    client
+        .submit_order(make_submit_cmd_with_params(&order, params))
+        .unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        last_action.lock().await.as_ref().unwrap()["grouping"],
+        json!({"p": 40000})
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_submit_market_order_uses_resolved_slippage_from_params() {
     // Submitting a MARKET order with `Params{"market_order_slippage_bps": 50}`
     // overrides the config default (50 in test config; pick a value clearly

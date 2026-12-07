@@ -4196,9 +4196,11 @@ impl HyperliquidHttpClient {
 
         // For grouped orders (NormalTpsl/PositionTpsl) the exchange returns a
         // single status for the whole group, so only enforce 1:1 matching for
-        // ungrouped (Na) submissions.
-        if grouping == HyperliquidExchangeGrouping::Na
-            && order_response.statuses.len() != orders.len()
+        // ordinary and priority submissions.
+        if matches!(
+            grouping,
+            HyperliquidExchangeGrouping::Na | HyperliquidExchangeGrouping::Priority { .. }
+        ) && order_response.statuses.len() != orders.len()
         {
             return Err(Error::bad_request(format!(
                 "Mismatch between submitted orders ({}) and response statuses ({})",

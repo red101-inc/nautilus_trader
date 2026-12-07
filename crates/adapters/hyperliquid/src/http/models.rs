@@ -880,6 +880,46 @@ mod tests {
     use super::*;
     use crate::http::query::ExchangeAction;
 
+    #[test]
+    fn grouping_wire_formats() {
+        use HyperliquidExchangeGrouping::*;
+        for (grouping, json, bytes) in [
+            (Na, json!("na"), "a26e61"),
+            (NormalTpsl, json!("normalTpsl"), "aa6e6f726d616c5470736c"),
+            (
+                PositionTpsl,
+                json!("positionTpsl"),
+                "ac706f736974696f6e5470736c",
+            ),
+            (Priority { p: 40_000 }, json!({"p":40000}), "81a170cd9c40"),
+        ] {
+            let bytes = hex::decode(bytes).unwrap();
+            assert_eq!(rmp_serde::to_vec_named(&grouping).unwrap(), bytes);
+            assert_eq!(
+                rmp_serde::from_slice::<HyperliquidExchangeGrouping>(&bytes).unwrap(),
+                grouping
+            );
+            assert_eq!(serde_json::to_value(grouping).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<HyperliquidExchangeGrouping>(json).unwrap(),
+                grouping
+            );
+        }
+    }
+
+    #[test]
+    fn priority_order_matches_python_msgpack() {
+        let wire = json!({"type":"order","orders":[{"a":0,"b":true,"p":"50000","s":"0.1",
+            "r":false,"t":{"limit":{"tif":"Ioc"}}}],"grouping":{"p":40000}});
+        let action: HyperliquidExchangeAction = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&action).unwrap(), wire);
+        // Python msgpack.packb of the wire object above, preserving literal key order.
+        assert_eq!(
+            hex::encode(rmp_serde::to_vec_named(&action).unwrap()),
+            "83a474797065a56f72646572a66f72646572739186a16100a162c3a170a53530303030a173a3302e31a172c2a17481a56c696d697481a3746966a3496f63a867726f7570696e6781a170cd9c40"
+        );
+    }
+
     #[rstest]
     #[case(0)]
     #[case(1)]
@@ -1632,18 +1672,72 @@ pub enum HyperliquidExchangeTpSl {
 }
 
 /// Order grouping strategy for linked TP/SL orders in exchange endpoint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HyperliquidExchangeGrouping {
     /// No grouping semantics.
-    #[serde(rename = "na")]
     #[default]
     Na,
     /// Normal TP/SL grouping (linked orders).
-    #[serde(rename = "normalTpsl")]
     NormalTpsl,
     /// Position-level TP/SL grouping.
-    #[serde(rename = "positionTpsl")]
     PositionTpsl,
+    /// Priority fee, expressed as a fraction with denominator 100 million.
+    Priority {
+        /// Integer fee rate.
+        p: u64,
+    },
+}
+
+impl Serialize for HyperliquidExchangeGrouping {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Na => serializer.serialize_str("na"),
+            Self::NormalTpsl => serializer.serialize_str("normalTpsl"),
+            Self::PositionTpsl => serializer.serialize_str("positionTpsl"),
+            Self::Priority { p } => serializer.collect_map([("p", p)]),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HyperliquidExchangeGrouping {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        struct GroupingVisitor;
+
+        impl<'de> Visitor<'de> for GroupingVisitor {
+            type Value = HyperliquidExchangeGrouping;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a grouping string or a single priority fee entry")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "na" => Ok(Self::Value::Na),
+                    "normalTpsl" => Ok(Self::Value::NormalTpsl),
+                    "positionTpsl" => Ok(Self::Value::PositionTpsl),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["na", "normalTpsl", "positionTpsl"],
+                    )),
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if map.next_key::<String>()?.as_deref() != Some("p") {
+                    return Err(A::Error::custom("expected priority fee key p"));
+                }
+                let p = map.next_value::<u64>()?;
+                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("expected exactly one priority fee entry"));
+                }
+                Ok(Self::Value::Priority { p })
+            }
+        }
+
+        deserializer.deserialize_any(GroupingVisitor)
+    }
 }
 
 /// Order kind specification for the `t` field in exchange endpoint order requests.
