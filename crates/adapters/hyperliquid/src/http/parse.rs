@@ -20,8 +20,8 @@ use nautilus_core::{Params, UUID4, UnixNanos, datetime::unix_nanos_to_iso8601};
 use nautilus_model::{
     data::TradeTick,
     enums::{
-        AggressorSide, AssetClass, CurrencyType, LiquiditySide, OrderSide, OrderStatus, OrderType,
-        PositionSide, TimeInForce, TriggerType,
+        AggressorSide, AssetClass, AvgPxReconciliation, CurrencyType, LiquiditySide, OrderSide,
+        OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{BinaryOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
@@ -1341,7 +1341,9 @@ pub fn parse_position_status_report(
     let ts_last = ts_init;
     let avg_px_open = position.entry_px;
 
-    // Hyperliquid uses netting (one position per instrument), not hedging
+    // Hyperliquid uses netting (one position per instrument), not hedging. Its entry price
+    // averages every lot of the instrument and survives a partial close, so it cannot be
+    // compared with strategies that hold the instrument as separate hedging positions
     Ok(PositionStatusReport::new(
         account_id,
         instrument_id,
@@ -1353,7 +1355,8 @@ pub fn parse_position_status_report(
         None, // No venue_position_id for netting positions
         avg_px_open,
     )
-    .with_avg_px_open_precision(instrument.price_precision()))
+    .with_avg_px_open_precision(instrument.price_precision())
+    .with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly))
 }
 
 /// Parse a spot token balance into a [`PositionStatusReport`] against the spot instrument.
@@ -1466,7 +1469,8 @@ mod tests {
             None,
             Some(avg_px_open),
         )
-        .with_avg_px_open_precision(expected_precision);
+        .with_avg_px_open_precision(expected_precision)
+        .with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly);
         let beyond_allowance = avg_px_open
             + avg_px_open * dec!(0.0001)
             + Decimal::new(2, u32::from(expected_precision));
