@@ -3762,8 +3762,7 @@ impl ExecutionManager {
         }
 
         if self.config.open_check_open_only
-            && (order.is_inflight()
-                || self.order_inflight_checks.contains_key(&client_order_id)
+            && (self.order_inflight_checks.contains_key(&client_order_id)
                 || self.order_query_recency.within(
                     &client_order_id,
                     Duration::from_millis(u64::from(self.config.single_order_query_delay_ms)),
@@ -4695,6 +4694,30 @@ impl ExecutionManager {
             && report.filled_qty == order.filled_qty()
         {
             return Ok(Vec::new());
+        }
+
+        if matches!(
+            order.status(),
+            OrderStatus::PendingCancel | OrderStatus::PendingUpdate
+        ) && !self
+            .order_inflight_checks
+            .contains_key(&order.client_order_id())
+            && matches!(
+                report.order_status,
+                OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PartiallyFilled
+            )
+            && !should_reconciliation_update(order, report)
+            && report.filled_qty == order.filled_qty()
+        {
+            // No in-memory inflight check exists (e.g., restored after restart),
+            // and the venue confirms the order is still live without the pending
+            // command applied: restore its pre-command status so strategies can act.
+            events.extend(create_reconciliation_command_rejections(
+                order,
+                "RECONCILIATION_PENDING_COMMAND_UNTRACKED",
+                ts_now,
+            ));
+            return Ok(events);
         }
 
         events.extend(reconcile_order_report_with_commission(
@@ -7844,6 +7867,166 @@ mod tests {
                 .is_none()
         );
         assert_eq!(manager.recon_check_retry_count(&client_order_id), 0);
+    }
+
+    #[rstest]
+    #[case::pending_cancel(OrderStatus::PendingCancel)]
+    #[case::pending_update(OrderStatus::PendingUpdate)]
+    #[case::submitted(OrderStatus::Submitted)]
+    fn test_open_only_queries_untracked_restored_inflight_order(#[case] status: OrderStatus) {
+        let client_order_id = ClientOrderId::from("O-RESTORED-INFLIGHT");
+        let venue_order_id = VenueOrderId::from("V-RESTORED-INFLIGHT");
+        let account_id = AccountId::from("TEST-001");
+        let client_id = ClientId::from("TEST");
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        if status == OrderStatus::Submitted {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument_id)
+                .client_order_id(client_order_id)
+                .side(OrderSide::Buy)
+                .price(Price::from("100.0"))
+                .quantity(Quantity::from("10.0"))
+                .build();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(client_id), false)
+                .unwrap();
+            let submitted = nautilus_model::events::OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                client_order_id,
+                account_id,
+                UUID4::new(),
+                UnixNanos::from(1_000),
+                UnixNanos::from(1_000),
+            );
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Submitted(submitted))
+                .unwrap();
+        } else {
+            insert_accepted_limit_order(
+                &cache,
+                client_order_id,
+                venue_order_id,
+                instrument_id,
+                client_id,
+            );
+            let order = cache.borrow().order_owned(&client_order_id).unwrap();
+            let pending = match status {
+                OrderStatus::PendingCancel => OrderEventAny::PendingCancel(
+                    OrderPendingCancelSpec::builder()
+                        .trader_id(order.trader_id())
+                        .strategy_id(order.strategy_id())
+                        .instrument_id(order.instrument_id())
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .venue_order_id(venue_order_id)
+                        .build(),
+                ),
+                OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(
+                    OrderPendingUpdateSpec::builder()
+                        .trader_id(order.trader_id())
+                        .strategy_id(order.strategy_id())
+                        .instrument_id(order.instrument_id())
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .venue_order_id(venue_order_id)
+                        .build(),
+                ),
+                _ => unreachable!(),
+            };
+            cache.borrow_mut().update_order(&pending).unwrap();
+        }
+
+        let mut manager = ExecutionManager::new(
+            clock,
+            cache,
+            ExecutionManagerConfig {
+                open_check_open_only: true,
+                open_check_missing_retries: 1,
+                ..Default::default()
+            },
+        )
+        .expect("valid config");
+
+        // Without an in-memory inflight check (e.g., restored from cache after restart),
+        // open-only reconciliation must query the venue instead of skipping forever.
+        assert!(
+            manager
+                .prepare_missing_order_query(client_order_id)
+                .is_some(),
+            "untracked restored {status:?} order must be queried in open-only mode"
+        );
+
+        // Once tracked in-memory by the active process, open-only reconciliation defers to it.
+        manager.register_inflight(client_order_id, UUID4::new());
+        assert!(
+            manager
+                .prepare_missing_order_query(client_order_id)
+                .is_none(),
+            "in-memory tracked {status:?} order must still defer to inflight checks"
+        );
+    }
+
+    #[rstest]
+    #[case::pending_cancel(OrderStatus::PendingCancel)]
+    #[case::pending_update(OrderStatus::PendingUpdate)]
+    fn test_reconcile_order_report_restores_untracked_pending_command_when_venue_is_accepted(
+        #[case] pending_status: OrderStatus,
+    ) {
+        let (mut manager, cache, order, mut report, instrument) = cached_commission_fixtures();
+        let client_order_id = order.client_order_id();
+        let venue_order_id = order.venue_order_id().unwrap();
+        let account_id = report.account_id;
+        let pending = match pending_status {
+            OrderStatus::PendingCancel => OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            ),
+            OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            ),
+            _ => unreachable!(),
+        };
+        let mut order = cache.borrow_mut().update_order(&pending).unwrap();
+        report.order_status = OrderStatus::Accepted;
+        report.filled_qty = Quantity::from("0.0");
+
+        // While tracked in-memory, an unchanged Accepted snapshot keeps the command pending.
+        manager.register_inflight(client_order_id, UUID4::new());
+        let tracked_events = manager
+            .reconcile_order_report(&order, &report, Some(&instrument), None)
+            .unwrap();
+        assert!(tracked_events.is_empty());
+
+        // When not tracked in-memory (restored after restart), restore Accepted via command rejection.
+        manager.clear_recon_tracking(&client_order_id, true);
+        let restored_events = manager
+            .reconcile_order_report(&order, &report, Some(&instrument), None)
+            .unwrap();
+        assert_eq!(restored_events.len(), 1);
+        for event in restored_events {
+            order.apply(event).unwrap();
+        }
+        assert_eq!(order.status(), OrderStatus::Accepted);
     }
 
     #[rstest]
