@@ -12645,6 +12645,81 @@ fn test_reduce_only_hedging_fill_without_position_id_does_not_mutate_unsafe_cand
     }
 }
 
+#[rstest]
+#[case::unique(1, true)]
+#[case::ambiguous(2, false)]
+fn test_reduce_only_hedging_venue_fill_reduces_unique_position_of_other_strategy(
+    mut execution_engine: ExecutionEngine,
+    #[case] other_position_count: usize,
+    #[case] reduces: bool,
+) {
+    let account_id = AccountId::test_default();
+    let claimant_id = StrategyId::test_default();
+    let owner_id = StrategyId::from("OTHER-002");
+    let instrument = audusd_sim();
+
+    register_stub_client(
+        &mut execution_engine,
+        account_id,
+        &instrument,
+        OmsType::Hedging,
+    );
+
+    for index in 0..other_position_count {
+        let open_order = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(owner_id)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(format!("OTHER-OPEN-{index}")))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100_000))
+            .build();
+        add_order_and_process_fill(
+            &mut execution_engine,
+            &open_order,
+            &instrument,
+            account_id,
+            &format!("V-OTHER-{index}"),
+            &format!("T-OTHER-{index}"),
+        );
+    }
+
+    // Reconciliation initializes a venue order under the claiming strategy, whoever holds
+    // the position the order reduces
+    let mut init = OrderTestBuilder::new(OrderType::Market)
+        .strategy_id(claimant_id)
+        .instrument_id(instrument.id)
+        .client_order_id(ClientOrderId::from("VENUE-REDUCE"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(100_000))
+        .reduce_only(true)
+        .build()
+        .init_event()
+        .clone();
+    init.reconciliation = true;
+    let reduce_order = OrderAny::try_from(init).unwrap();
+    add_order_and_process_fill(
+        &mut execution_engine,
+        &reduce_order,
+        &instrument,
+        account_id,
+        "V-VENUE-REDUCE",
+        "T-VENUE-REDUCE",
+    );
+
+    let cache = execution_engine.cache().borrow();
+
+    assert_eq!(
+        cache.positions_total_count(None, Some(&instrument.id), None, Some(&account_id), None),
+        other_position_count,
+    );
+    assert_eq!(
+        cache
+            .positions_open(None, Some(&instrument.id), None, Some(&account_id), None)
+            .len(),
+        if reduces { 0 } else { other_position_count },
+    );
+}
+
 fn register_stub_client(
     execution_engine: &mut ExecutionEngine,
     account_id: AccountId,

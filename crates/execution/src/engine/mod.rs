@@ -4060,23 +4060,34 @@ impl ExecutionEngine {
             return None;
         }
 
-        let mut candidates = cache
-            .positions_open(
-                None,
-                Some(&fill.instrument_id),
-                Some(&fill.strategy_id),
-                Some(&fill.account_id),
-                None,
-            )
-            .into_iter()
-            .filter(|position| position.is_opposite_side(fill.order_side));
-        let position = candidates.next()?;
-        if candidates.next().is_some() || !order.would_reduce_only(position.side, position.quantity)
-        {
-            return None;
+        let reducible = |strategy_id: Option<&StrategyId>| {
+            let mut candidates = cache
+                .positions_open(
+                    None,
+                    Some(&fill.instrument_id),
+                    strategy_id,
+                    Some(&fill.account_id),
+                    None,
+                )
+                .into_iter()
+                .filter(|position| position.is_opposite_side(fill.order_side));
+            let position = candidates.next()?;
+            let unique = candidates.next().is_none()
+                && order.would_reduce_only(position.side, position.quantity);
+            Some(unique.then_some(position.id))
+        };
+
+        if let Some(position_id) = reducible(Some(&fill.strategy_id)) {
+            return position_id;
         }
 
-        Some(position.id)
+        // A venue order is initialized under the strategy claiming its instrument, which need
+        // not hold the position the order reduces
+        if order.init_event().reconciliation {
+            return reducible(None).flatten();
+        }
+
+        None
     }
 
     fn determine_netting_position_id(
