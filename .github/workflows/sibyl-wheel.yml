@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   rust-tests:
-    if: github.repository == 'super-ito/nautilus_trader' && github.ref_type != 'tag'
+    if: github.repository == 'red101-inc/nautilus_trader' && github.ref_type != 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -55,7 +55,7 @@ jobs:
   # and only for a release tag, a manual run, or the CI branch that verifies this job.
   wheel:
     if: >-
-      github.repository == 'super-ito/nautilus_trader' &&
+      github.repository == 'red101-inc/nautilus_trader' &&
       (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' ||
        github.ref_name == 'ci/sibyl-wheel-7151')
     runs-on: nscloud-ubuntu-24.04-amd64-32x64
@@ -108,7 +108,7 @@ jobs:
 
   release:
     if: >-
-      github.repository == 'super-ito/nautilus_trader' &&
+      github.repository == 'red101-inc/nautilus_trader' &&
       github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
       contains(github.ref_name, '-hl-priority.')
     needs: wheel
