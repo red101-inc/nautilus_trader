@@ -67,10 +67,20 @@ jobs:
           bash scripts/ci/free-disk-space.sh --android --dotnet --docker-images --swap-storage \
             --tool-cache --haskell --large-packages --extra --max-build
 
+      # The release profile's fat LTO link exceeds the 16 GB runner memory; swap keeps the
+      # wheel identical in build settings to the hand-built releases instead of switching LTO.
+      - name: Add swap for the fat LTO link
+        run: |
+          sudo fallocate -l 24G /mnt/sibyl-swap
+          sudo chmod 600 /mnt/sibyl-swap
+          sudo mkswap /mnt/sibyl-swap
+          sudo swapon /mnt/sibyl-swap
+          free -g
+
       - name: Build the CPython 3.13 manylinux wheel
         run: |
           docker run --rm -i --user "$(id -u):$(id -g)" \
-            -e HOME=/tmp -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_RELEASE_LTO=thin \
+            -e HOME=/tmp -e CARGO_BUILD_JOBS=2 \
             -v "$GITHUB_WORKSPACE:/src" -w /src "$MANYLINUX_IMAGE" bash -euo pipefail <<'BUILD'
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | \
             sh -s -- -y --profile minimal --default-toolchain "$(bash scripts/rust-toolchain.sh)"
