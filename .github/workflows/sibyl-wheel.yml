@@ -51,8 +51,11 @@ jobs:
             -p nautilus-hyperliquid -p nautilus-execution -p nautilus-live \
             --features nautilus-live/test-support
 
+  # The fat-LTO wheel takes about an hour on a hosted runner; build it only for a release tag or on request.
   wheel:
-    if: github.repository == 'super-ito/nautilus_trader'
+    if: >-
+      github.repository == 'super-ito/nautilus_trader' &&
+      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
