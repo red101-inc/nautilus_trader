@@ -51,12 +51,14 @@ jobs:
             -p nautilus-hyperliquid -p nautilus-execution -p nautilus-live \
             --features nautilus-live/test-support
 
-  # The fat-LTO wheel takes about an hour on a hosted runner; build it only for a release tag or on request.
+  # The release profile's fat LTO link exceeds a 16 GB hosted runner, so the wheel builds on Namespace,
+  # and only for a release tag, a manual run, or the CI branch that verifies this job.
   wheel:
     if: >-
       github.repository == 'super-ito/nautilus_trader' &&
-      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-24.04
+      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' ||
+       github.ref_name == 'ci/sibyl-wheel-7151')
+    runs-on: nscloud-ubuntu-24.04-amd64-32x64
     timeout-minutes: 120
     env:
       MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_34_x86_64@sha256:b2691ee55323e1055cd6b383c011f680477b0a6daddcce30c827f1fb8cf7dc2b
@@ -65,25 +67,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free runner disk space
-        run: |
-          bash scripts/ci/free-disk-space.sh --android --dotnet --docker-images --swap-storage \
-            --tool-cache --haskell --large-packages --extra --max-build
-
-      # The release profile's fat LTO link exceeds the 16 GB runner memory; swap keeps the
-      # wheel identical in build settings to the hand-built releases instead of switching LTO.
-      - name: Add swap for the fat LTO link
-        run: |
-          sudo fallocate -l 24G /mnt/sibyl-swap
-          sudo chmod 600 /mnt/sibyl-swap
-          sudo mkswap /mnt/sibyl-swap
-          sudo swapon /mnt/sibyl-swap
-          free -g
-
       - name: Build the CPython 3.13 manylinux wheel
         run: |
           docker run --rm -i --user "$(id -u):$(id -g)" \
-            -e HOME=/tmp -e CARGO_BUILD_JOBS=2 \
+            -e HOME=/tmp \
             -v "$GITHUB_WORKSPACE:/src" -w /src "$MANYLINUX_IMAGE" bash -euo pipefail <<'BUILD'
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | \
             sh -s -- -y --profile minimal --default-toolchain "$(bash scripts/rust-toolchain.sh)"

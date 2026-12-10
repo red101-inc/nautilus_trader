@@ -6,3 +6,4 @@ self-hosted-runner:
     - depot-windows-2022-8
     - self-hosted-linux-x86
     - build
+    - nscloud-ubuntu-24.04-amd64-32x64
