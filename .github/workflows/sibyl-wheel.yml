@@ -2,7 +2,7 @@ name: Sibyl Nautilus CI
 
 on:
   push:
-    branches: [v2.0.0rc10-hl-priority, ci/sibyl-wheel-7151]
+    branches: [v2.0.0rc10-hl-priority]
     tags: ['v*-hl-priority.*']
   pull_request:
     branches: [v2.0.0rc10-hl-priority]
@@ -52,12 +52,11 @@ jobs:
             --features nautilus-live/test-support
 
   # The release profile's fat LTO link exceeds a 16 GB hosted runner, so the wheel builds on Namespace,
-  # and only for a release tag, a manual run, or the CI branch that verifies this job.
+  # and only for a release tag or a manual run.
   wheel:
     if: >-
       github.repository == 'red101-inc/nautilus_trader' &&
-      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' ||
-       github.ref_name == 'ci/sibyl-wheel-7151')
+      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: nscloud-ubuntu-24.04-amd64-32x64
     timeout-minutes: 120
     env:
