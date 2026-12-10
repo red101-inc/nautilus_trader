@@ -82,6 +82,12 @@ jobs:
           cd python
           maturin build --locked --release --compatibility manylinux_2_34 \
             --interpreter /opt/python/cp313-cp313/bin/python --out ../dist
+
+          /opt/python/cp313-cp313/bin/python -m venv /tmp/wheel-venv
+          cd /tmp
+          wheel_python=/tmp/wheel-venv/bin/python
+          "$wheel_python" -m pip install --no-deps /src/dist/*.whl
+          "$wheel_python" -I -c 'import nautilus_trader; print(nautilus_trader.__version__)'
           BUILD
 
       - name: Hash the wheel
@@ -91,17 +97,6 @@ jobs:
           wheels=(nautilus_trader-*-cp313-cp313-manylinux_2_34_x86_64.whl)
           test "${#wheels[@]}" -eq 1
           sha256sum "${wheels[0]}" > "${wheels[0]}.sha256"
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-
-      - name: Verify wheel import in a fresh venv
-        working-directory: ${{ runner.temp }}
-        run: |
-          python -m venv "$RUNNER_TEMP/wheel-venv"
-          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
-          "$RUNNER_TEMP/wheel-venv/bin/python" -I -c 'import nautilus_trader; print(nautilus_trader.__version__)'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
