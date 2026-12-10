@@ -1,0 +1,144 @@
+name: Sibyl Nautilus CI
+
+on:
+  push:
+    branches: [v2.0.0rc10-hl-priority, ci/sibyl-wheel-7151]
+    tags: ['v*-hl-priority.*']
+  pull_request:
+    branches: [v2.0.0rc10-hl-priority]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    if: github.repository == 'super-ito/nautilus_trader' && github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          bash scripts/ci/free-disk-space.sh --android --dotnet --docker-images --swap-storage \
+            --tool-cache --haskell --large-packages --extra --max-build
+
+      - name: Read pinned Rust and nextest versions
+        id: tools
+        run: |
+          echo "rust=$(bash scripts/rust-toolchain.sh)" >> "$GITHUB_OUTPUT"
+          echo "nextest=$(bash scripts/cargo-tool-version.sh cargo-nextest)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          cache: false
+          rustflags: ""
+
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-nextest@${{ steps.tools.outputs.nextest }}
+
+      - name: Run tests for the fork's Rust changes
+        run: |
+          cargo nextest run --locked --profile ci --cargo-profile ci-pr --lib --tests \
+            -p nautilus-hyperliquid -p nautilus-execution -p nautilus-live \
+            --features nautilus-live/test-support
+
+  wheel:
+    if: github.repository == 'super-ito/nautilus_trader'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_34_x86_64@sha256:b2691ee55323e1055cd6b383c011f680477b0a6daddcce30c827f1fb8cf7dc2b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: |
+          bash scripts/ci/free-disk-space.sh --android --dotnet --docker-images --swap-storage \
+            --tool-cache --haskell --large-packages --extra --max-build
+
+      - name: Build the CPython 3.13 manylinux wheel
+        run: |
+          docker run --rm -i --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp -e CARGO_BUILD_JOBS=2 \
+            -v "$GITHUB_WORKSPACE:/src" -w /src "$MANYLINUX_IMAGE" bash -euo pipefail <<'BUILD'
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain "$(bash scripts/rust-toolchain.sh)"
+          export PATH="$HOME/.cargo/bin:/opt/python/cp313-cp313/bin:$PATH"
+          python -m venv /tmp/wheel-tools
+          export PATH="/tmp/wheel-tools/bin:$PATH"
+          python -m pip install --no-cache-dir "maturin==$(bash scripts/maturin-version.bash)"
+          bash scripts/package-version.sh --check
+          cd python
+          maturin build --locked --release --compatibility manylinux_2_34 \
+            --interpreter /opt/python/cp313-cp313/bin/python --out ../dist
+          BUILD
+
+      - name: Hash the wheel
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          wheels=(nautilus_trader-*-cp313-cp313-manylinux_2_34_x86_64.whl)
+          test "${#wheels[@]}" -eq 1
+          sha256sum "${wheels[0]}" > "${wheels[0]}.sha256"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Verify wheel import in a fresh venv
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+          "$RUNNER_TEMP/wheel-venv/bin/python" -I -c 'import nautilus_trader; print(nautilus_trader.__version__)'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sibyl-cp313-manylinux-x86_64
+          path: |
+            dist/*.whl
+            dist/*.whl.sha256
+          if-no-files-found: error
+
+  release:
+    if: >-
+      github.repository == 'super-ito/nautilus_trader' &&
+      github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
+      contains(github.ref_name, '-hl-priority.')
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: sibyl-wheel-release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sibyl-cp313-manylinux-x86_64
+          path: dist
+
+      - name: Attach wheel and checksum to the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check ./*.whl.sha256
+          if ! gh release view "$TAG" --json tagName >/dev/null; then
+            gh release create "$TAG" --verify-tag --generate-notes ./*.whl ./*.whl.sha256
+            exit
+          fi
+          gh release upload "$TAG" ./*.whl ./*.whl.sha256
