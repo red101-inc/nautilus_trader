@@ -1489,8 +1489,10 @@ impl BlockchainDataClientCore {
     /// Uses two paths depending on whether the pool has been synced to the database:
     /// - **Never synced**: Streams events from HyperSync, restores from on-chain RPC, returns `(profiler, true)`.
     /// - **Previously synced**: Syncs new events to DB, streams from DB, returns `(profiler, false)`.
+    /// - **No database**: Takes the never-synced path from the pool's creation block on every call.
     ///
-    /// Both paths restore from the latest valid snapshot first (if available), otherwise initialize with pool's initial price.
+    /// With a database, both paths restore from the latest valid snapshot first (if available),
+    /// otherwise initialize with pool's initial price.
     ///
     /// # Returns
     ///
@@ -1499,11 +1501,7 @@ impl BlockchainDataClientCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if database is not initialized or event processing fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the database reference is unavailable.
+    /// Returns an error if event processing or the RPC snapshot restore fails.
     pub async fn bootstrap_latest_pool_profiler(
         &mut self,
         pool: &SharedPool,
@@ -1514,16 +1512,18 @@ impl BlockchainDataClientCore {
             pool.address
         );
 
-        if self.cache.database.is_none() {
-            anyhow::bail!(
-                "Database is not initialized, so we cannot properly bootstrap the latest pool profiler"
-            );
-        }
-
         let to_block = match to_block {
             Some(block) => block,
             None => self.hypersync_client.current_block().await,
         };
+
+        if self.cache.database.is_none() {
+            let profiler = PoolProfiler::new(Arc::clone(pool));
+            return self
+                .construct_pool_profiler_from_hypersync_rpc(profiler, None, to_block)
+                .await;
+        }
+
         let (mut profiler, from_position) = self
             .seed_pool_profiler_from_latest_snapshot(pool, to_block)
             .await?;
@@ -1840,12 +1840,11 @@ impl BlockchainDataClientCore {
                 } else {
                     let initialize_event = dex_extended.parse_initialize_event_hypersync(&log)?;
                     profiler.initialize(initialize_event.sqrt_price_x96)?;
-                    self.cache
-                        .database
-                        .as_ref()
-                        .unwrap()
-                        .update_pool_initial_price_tick(self.chain.chain_id, &initialize_event)
-                        .await?;
+                    if let Some(database) = &self.cache.database {
+                        database
+                            .update_pool_initial_price_tick(self.chain.chain_id, &initialize_event)
+                            .await?;
+                    }
                 }
             } else if event_sig_bytes == mint_sig_bytes {
                 let mint_event = dex_extended.parse_mint_event_hypersync(&log)?;
