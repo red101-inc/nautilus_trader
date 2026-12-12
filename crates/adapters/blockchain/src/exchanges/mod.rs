@@ -17,7 +17,7 @@ use nautilus_model::defi::{Blockchain, Chain, DexType};
 
 use crate::exchanges::{
     arbitrum::ARBITRUM_DEX_EXTENDED_MAP, base::BASE_DEX_EXTENDED_MAP, bsc::BSC_DEX_EXTENDED_MAP,
-    ethereum::ETHEREUM_DEX_EXTENDED_MAP, extended::DexExtended,
+    ethereum::ETHEREUM_DEX_EXTENDED_MAP, extended::DexExtended, mantle::MANTLE_DEX_EXTENDED_MAP,
 };
 
 pub mod arbitrum;
@@ -25,6 +25,7 @@ pub mod base;
 pub mod bsc;
 pub mod ethereum;
 pub mod extended;
+pub mod mantle;
 pub mod parsing;
 
 /// Returns a map of all DEX names to Dex instances across all chains
@@ -38,6 +39,7 @@ pub fn get_dex_extended(
         Blockchain::Base => BASE_DEX_EXTENDED_MAP.get(dex_type).copied(),
         Blockchain::Arbitrum => ARBITRUM_DEX_EXTENDED_MAP.get(dex_type).copied(),
         Blockchain::Bsc => BSC_DEX_EXTENDED_MAP.get(dex_type).copied(),
+        Blockchain::Mantle => MANTLE_DEX_EXTENDED_MAP.get(dex_type).copied(),
         _ => None,
     }
 }
@@ -50,6 +52,7 @@ pub fn get_supported_dexes_for_chain(blockchain: Blockchain) -> Vec<String> {
         Blockchain::Base => BASE_DEX_EXTENDED_MAP.keys().copied().collect(),
         Blockchain::Arbitrum => ARBITRUM_DEX_EXTENDED_MAP.keys().copied().collect(),
         Blockchain::Bsc => BSC_DEX_EXTENDED_MAP.keys().copied().collect(),
+        Blockchain::Mantle => MANTLE_DEX_EXTENDED_MAP.keys().copied().collect(),
         _ => vec![],
     };
 
@@ -63,11 +66,12 @@ pub fn get_supported_dexes_for_chain(blockchain: Blockchain) -> Vec<String> {
 ///
 /// Other chains (for example Polygon) are valid for block-level `sync-blocks` but have no DEX
 /// registrations, so DEX commands reject them.
-pub const DEX_SUPPORTED_CHAINS: [Blockchain; 4] = [
+pub const DEX_SUPPORTED_CHAINS: [Blockchain; 5] = [
     Blockchain::Ethereum,
     Blockchain::Base,
     Blockchain::Arbitrum,
     Blockchain::Bsc,
+    Blockchain::Mantle,
 ];
 
 /// The capability tiers a registered DEX reaches on a chain, derived from its parser presence.
@@ -93,6 +97,7 @@ pub fn dex_capabilities_for_chain(blockchain: Blockchain) -> Vec<DexCapability> 
         Blockchain::Base => BASE_DEX_EXTENDED_MAP.keys().copied().collect(),
         Blockchain::Arbitrum => ARBITRUM_DEX_EXTENDED_MAP.keys().copied().collect(),
         Blockchain::Bsc => BSC_DEX_EXTENDED_MAP.keys().copied().collect(),
+        Blockchain::Mantle => MANTLE_DEX_EXTENDED_MAP.keys().copied().collect(),
         _ => return Vec::new(),
     };
     dex_types.sort_by_key(ToString::to_string);
@@ -235,12 +240,14 @@ mod tests {
     #[case(Blockchain::Base)]
     #[case(Blockchain::Arbitrum)]
     #[case(Blockchain::Bsc)]
+    #[case(Blockchain::Mantle)]
     fn test_dex_signature_parser_parity_for_chain(#[case] blockchain: Blockchain) {
         let dex_types: Vec<DexType> = match blockchain {
             Blockchain::Ethereum => ETHEREUM_DEX_EXTENDED_MAP.keys().copied().collect(),
             Blockchain::Base => BASE_DEX_EXTENDED_MAP.keys().copied().collect(),
             Blockchain::Arbitrum => ARBITRUM_DEX_EXTENDED_MAP.keys().copied().collect(),
             Blockchain::Bsc => BSC_DEX_EXTENDED_MAP.keys().copied().collect(),
+            Blockchain::Mantle => MANTLE_DEX_EXTENDED_MAP.keys().copied().collect(),
             _ => panic!("unsupported chain in test"),
         };
         assert!(
@@ -277,6 +284,7 @@ mod tests {
     #[case(Blockchain::Base)]
     #[case(Blockchain::Arbitrum)]
     #[case(Blockchain::Ethereum)]
+    #[case(Blockchain::Mantle)]
     fn test_pancakeswap_v3_supports_pool_analysis(#[case] blockchain: Blockchain) {
         let dex_extended = get_dex_extended(blockchain, &DexType::PancakeSwapV3)
             .expect("PancakeSwapV3 should be registered");
@@ -292,6 +300,7 @@ mod tests {
     #[case(Blockchain::Ethereum, DexType::UniswapV3, true, true, true)]
     #[case(Blockchain::Base, DexType::UniswapV3, true, true, true)]
     #[case(Blockchain::Bsc, DexType::PancakeSwapV3, true, true, true)]
+    #[case(Blockchain::Mantle, DexType::PancakeSwapV3, true, true, true)]
     #[case(Blockchain::Base, DexType::AerodromeSlipstream, false, true, false)]
     #[case(Blockchain::Ethereum, DexType::UniswapV2, true, false, false)]
     #[case(Blockchain::Arbitrum, DexType::SushiSwapV2, false, false, false)]
