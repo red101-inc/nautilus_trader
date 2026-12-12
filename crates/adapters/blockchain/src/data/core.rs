@@ -61,7 +61,7 @@ use crate::{
         BlockchainRpcClient, BlockchainRpcClientAny,
         chains::{
             arbitrum::ArbitrumRpcClient, base::BaseRpcClient, bsc::BscRpcClient,
-            ethereum::EthereumRpcClient, polygon::PolygonRpcClient,
+            ethereum::EthereumRpcClient, mantle::MantleRpcClient, polygon::PolygonRpcClient,
         },
         http::BlockchainHttpRpcClient,
         types::BlockchainMessage,
@@ -272,6 +272,9 @@ impl BlockchainDataClientCore {
             }
             Blockchain::Bsc => {
                 BlockchainRpcClientAny::Bsc(BscRpcClient::new(wss_rpc_url, proxy_url))
+            }
+            Blockchain::Mantle => {
+                BlockchainRpcClientAny::Mantle(MantleRpcClient::new(wss_rpc_url, proxy_url))
             }
             _ => panic!("Unsupported blockchain {blockchain} for RPC connection"),
         };
