@@ -151,6 +151,22 @@ impl PoolProfiler {
         self.get_total_tick_count()
     }
 
+    /// Returns every tick the tick map tracks with its liquidityNet, sorted by tick.
+    ///
+    /// Crossing a tick upward adds its liquidityNet to the active liquidity, so callers can
+    /// walk the pool's liquidity curve away from the current price.
+    #[pyo3(name = "liquidity_net_by_tick")]
+    fn py_liquidity_net_by_tick(&self) -> Vec<(i32, i128)> {
+        let mut nets: Vec<(i32, i128)> = self
+            .tick_map
+            .get_all_ticks()
+            .iter()
+            .map(|(tick, state)| (*tick, state.liquidity_net))
+            .collect();
+        nets.sort_unstable_by_key(|(tick, _)| *tick);
+        nets
+    }
+
     /// Gets the count of positions that are currently active.
     ///
     /// Active positions are those with liquidity > 0 and whose tick range
@@ -327,6 +343,18 @@ mod tests {
             assert!(value.is_instance_of::<PyInt>());
             assert_eq!(value.str().unwrap().to_string(), sqrt_price_x96.to_string());
         });
+    }
+
+    #[rstest]
+    fn liquidity_net_by_tick_lists_every_tick_in_order() {
+        let mut profiler = PoolProfiler::new(pool());
+        profiler.tick_map.get_tick_or_init(20).liquidity_net = -7;
+        profiler.tick_map.get_tick_or_init(-10).liquidity_net = 7;
+
+        assert_eq!(
+            profiler.py_liquidity_net_by_tick(),
+            vec![(-10, 7), (20, -7)]
+        );
     }
 
     fn pool() -> Arc<Pool> {
