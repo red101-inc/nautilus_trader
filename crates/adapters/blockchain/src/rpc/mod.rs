@@ -28,7 +28,7 @@ use nautilus_network::websocket::TransportBackend;
 use crate::rpc::{
     chains::{
         arbitrum::ArbitrumRpcClient, base::BaseRpcClient, bsc::BscRpcClient,
-        ethereum::EthereumRpcClient, polygon::PolygonRpcClient,
+        ethereum::EthereumRpcClient, mantle::MantleRpcClient, polygon::PolygonRpcClient,
     },
     error::BlockchainRpcClientError,
     types::{BlockchainMessage, RpcEventType},
@@ -53,6 +53,7 @@ pub enum BlockchainRpcClientAny {
     Base(BaseRpcClient),
     Bsc(BscRpcClient),
     Ethereum(EthereumRpcClient),
+    Mantle(MantleRpcClient),
     Polygon(PolygonRpcClient),
 }
 
