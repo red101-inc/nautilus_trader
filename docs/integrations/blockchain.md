@@ -317,9 +317,10 @@ docker exec nautilus-database psql -U nautilus -d nautilus -Atc \
     "select count(*) from information_schema.tables where table_schema='public'"
 ```
 
-Pool snapshot generation and snapshot requests require a schema-initialized Postgres cache. Pool
-discovery and snapshot generation write `token`, `pool`, `pool_*_event`, `pool_snapshot`,
-`pool_position`, and `pool_tick` rows. Use a dedicated database or resettable Docker volume for
+Pool snapshot generation requires a schema-initialized Postgres cache. A live snapshot request without
+one rebuilds the pool profiler from the pool's events since creation and the RPC state at the current
+block on every request. Pool discovery and snapshot generation write `token`, `pool`, `pool_*_event`,
+`pool_snapshot`, `pool_position`, and `pool_tick` rows. Use a dedicated database or resettable Docker volume for
 repeatable or destructive data workloads.
 
 ## Data flow
