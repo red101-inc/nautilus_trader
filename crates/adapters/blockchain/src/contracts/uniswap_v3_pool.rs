@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use alloy::{
     primitives::{Address, U256, keccak256},
@@ -85,6 +85,10 @@ sol! {
 }
 
 const PANCAKESWAP_V3_PROTOCOL_FEE_LANE_SIZE: u32 = 65_536;
+
+/// Reads of one snapshot block before giving up on a node that has not reached it.
+const SNAPSHOT_READ_ATTEMPTS: u32 = 10;
+const SNAPSHOT_READ_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Protocol-fee encoding used by the pool's `slot0.feeProtocol` field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,15 +426,31 @@ impl UniswapV3PoolContract {
     ) -> Result<PoolSnapshot, UniswapV3PoolError> {
         // Fetch all data at the specified block
         let block = Some(block_position.number);
-        let global_state = self
-            .get_global_state(pool_address, block, fee_protocol_encoding)
-            .await?;
-        let ticks_map = self
-            .batch_get_ticks(pool_address, tick_values, block)
-            .await?;
-        let positions = self
-            .batch_get_positions(pool_address, position_keys, block)
-            .await?;
+        let mut attempt = 1;
+        let (global_state, ticks_map, positions) = loop {
+            match self
+                .read_snapshot_state(
+                    pool_address,
+                    tick_values,
+                    position_keys,
+                    block,
+                    fee_protocol_encoding,
+                )
+                .await
+            {
+                // The snapshot block can be the indexer's head, which a node may not serve yet
+                Err(UniswapV3PoolError::RpcError(e)) if attempt < SNAPSHOT_READ_ATTEMPTS => {
+                    log::warn!(
+                        "Retrying snapshot read for pool {pool_address} at block {} \
+                         (attempt {attempt}/{SNAPSHOT_READ_ATTEMPTS}): {e}",
+                        block_position.number
+                    );
+                    tokio::time::sleep(SNAPSHOT_READ_RETRY_DELAY).await;
+                    attempt += 1;
+                }
+                result => break result?,
+            }
+        };
 
         Ok(PoolSnapshot::new(
             instrument_id,
@@ -442,6 +462,26 @@ impl UniswapV3PoolContract {
             ts_event,
             ts_init,
         ))
+    }
+
+    async fn read_snapshot_state(
+        &self,
+        pool_address: &Address,
+        tick_values: &[i32],
+        position_keys: &[(Address, i32, i32)],
+        block: Option<u64>,
+        fee_protocol_encoding: FeeProtocolEncoding,
+    ) -> Result<(PoolState, HashMap<i32, PoolTick>, Vec<PoolPosition>), UniswapV3PoolError> {
+        let global_state = self
+            .get_global_state(pool_address, block, fee_protocol_encoding)
+            .await?;
+        let ticks_map = self
+            .batch_get_ticks(pool_address, tick_values, block)
+            .await?;
+        let positions = self
+            .batch_get_positions(pool_address, position_keys, block)
+            .await?;
+        Ok((global_state, ticks_map, positions))
     }
 }
 
@@ -644,5 +684,46 @@ mod tests {
             error,
             UniswapV3PoolError::CallFailed { field, .. } if field == "positions"
         ));
+    }
+
+    #[cfg(feature = "hypersync")]
+    #[tokio::test]
+    async fn fetch_snapshot_waits_for_node_to_reach_snapshot_block() {
+        use crate::rpc::http::tests::mock::{MockRpcState, start_mock_rpc_server};
+
+        // The snapshot block comes from HyperSync's head, which a load-balanced node can trail.
+        const BLOCK_ABOVE_HEAD: &str =
+            include_str!("../../test_data/contracts/rpc_eth_call_block_above_head.json");
+        const GLOBAL_STATE: &str =
+            include_str!("../../test_data/contracts/rpc_eth_call_pancake_v3_global_state.json");
+        const TRY_AGGREGATE_SELECTOR: &str = "0xbce38bd7";
+
+        let state = MockRpcState::default()
+            .with_call_response_sequence(TRY_AGGREGATE_SELECTOR, &[BLOCK_ABOVE_HEAD, GLOBAL_STATE]);
+        let addr = start_mock_rpc_server(state.clone()).await;
+        let client =
+            Arc::new(BlockchainHttpRpcClient::new(format!("http://{addr}"), None, None).unwrap());
+        let contract = UniswapV3PoolContract::new(client, 200);
+        let pool = alloy::primitives::address!("9608fecDdbeEa59Cff57f61353F6654962500566");
+
+        let snapshot = contract
+            .fetch_snapshot(
+                &pool,
+                InstrumentId::from(
+                    "0x9608fecDdbeEa59Cff57f61353F6654962500566.Mantle:PancakeSwapV3",
+                ),
+                &[],
+                &[],
+                BlockPosition::new(104_562_622, String::new(), 0, 0),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                FeeProtocolEncoding::PancakeSwapV3BasisPoints,
+            )
+            .await
+            .expect("snapshot should wait until the node serves the block");
+
+        assert_eq!(snapshot.state.current_tick, -61_531);
+        assert_eq!(snapshot.block_position.number, 104_562_622);
+        assert_eq!(state.recorded_requests().len(), 2);
     }
 }
