@@ -651,11 +651,15 @@ impl CoreBlockchainRpcClient {
                                         }
                                     }
                                 }
-                                return Err(BlockchainRpcClientError::InternalRpcClientError(
-                                    format!(
-                                        "Event type not found for defined subscription id {subscription_id}"
-                                    ),
-                                ));
+
+                                // The node still streams a subscription we no longer track,
+                                // e.g. one whose unsubscribe was lost to a cancelled receive
+                                log::warn!(
+                                    "Unsubscribing untracked subscription '{subscription_id}' on chain '{}'",
+                                    self.chain.name
+                                );
+                                self.unsubscribe_events(subscription_id.to_string()).await?;
+                                continue;
                             }
                             return Err(BlockchainRpcClientError::UnsupportedRpcResponseType(
                                 json.to_string(),
@@ -1200,6 +1204,55 @@ mod tests {
 
         let BlockchainRpcClientError::ClientError(message) = error else {
             panic!("expected client error from unsubscribe attempt");
+        };
+
+        assert_eq!(message, "Client not connected");
+    }
+
+    #[tokio::test]
+    async fn event_for_unknown_subscription_attempts_unsubscribe() {
+        let mut client = CoreBlockchainRpcClient::new(
+            Chain::from_chain_id(1)
+                .expect("Ethereum chain should exist")
+                .clone(),
+            "ws://127.0.0.1:9".to_string(),
+            None,
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.wss_consumer_rx = Some(rx);
+        // A subscription whose unsubscribe never went out keeps streaming under an id we dropped
+        tx.send(Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "eth_subscription",
+                "params": {
+                    "subscription": "0xorphan",
+                    "result": {
+                        "removed": false,
+                        "logIndex": "0x2a",
+                        "transactionIndex": "0x0",
+                        "transactionHash": "0x24058dde7caf5b8b70041de8b27731f20f927365f210247c3e720e947b9098e7",
+                        "blockHash": "0x1",
+                        "blockNumber": "0x1",
+                        "address": "0x1111111111111111111111111111111111111111",
+                        "data": "0x",
+                        "topics": []
+                    }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .expect("orphan event should enqueue");
+        drop(tx);
+
+        let error = client
+            .next_rpc_message()
+            .await
+            .expect_err("orphan event should attempt unsubscribe");
+
+        let BlockchainRpcClientError::ClientError(message) = error else {
+            panic!("expected client error from unsubscribe attempt, was {error:?}");
         };
 
         assert_eq!(message, "Client not connected");
