@@ -437,7 +437,10 @@ impl ParquetDataCatalog {
         })
     }
 
-    pub(crate) fn recover_consolidation(&self, directory: &ObjectPath) -> anyhow::Result<()> {
+    pub(crate) fn recover_consolidation(
+        &self,
+        directory: &ObjectPath,
+    ) -> anyhow::Result<Option<Vec<ObjectMeta>>> {
         self.execute_async(|| async {
             consolidation_state::recover(&self.object_store, directory).await
         })

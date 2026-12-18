@@ -387,7 +387,9 @@ pub(crate) async fn consolidate_parquet_files_from_object_store(
     )
     .await?;
     let directory = new_file_path.parent().unwrap_or_default();
-    consolidation_state::recover(&object_store, &directory).await
+    consolidation_state::recover(&object_store, &directory)
+        .await
+        .map(drop)
 }
 
 struct MergedParquet {

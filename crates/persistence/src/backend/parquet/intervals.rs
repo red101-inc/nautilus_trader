@@ -35,6 +35,13 @@ pub fn are_intervals_disjoint(intervals: &[(u64, u64)]) -> bool {
         .all(|&[(_, end), (start, _)]| end < start)
 }
 
+pub(super) fn promotion_overlap_message(directory: &str, existing: &[(u64, u64)]) -> String {
+    format!(
+        "Writing promoted groups for {directory} would create non-disjoint intervals. \
+         Existing intervals: {existing:?}"
+    )
+}
+
 /// Checks that `new` intervals are disjoint from each other and from `existing` ones.
 ///
 /// # Errors

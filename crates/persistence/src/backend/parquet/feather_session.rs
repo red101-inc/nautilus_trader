@@ -59,7 +59,7 @@ use object_store::path::Path as ObjectPath;
 use crate::{
     backend::parquet::{
         catalog::ParquetDataCatalog,
-        intervals::check_new_intervals_disjoint,
+        intervals::{check_new_intervals_disjoint, promotion_overlap_message},
         io::read_parquet_from_object_store,
         paths::{
             catalog_filename, make_object_store_path, query_intersects_filename,
@@ -779,8 +779,14 @@ impl ParquetDataCatalog {
         }
 
         let mut ready = Vec::new();
+        let single_directory = by_directory.len() == 1;
         for (directory, plans) in by_directory {
-            ready.extend(self.ready_directory_plans(data_type, &directory, plans)?);
+            ready.extend(self.ready_directory_plans(
+                data_type,
+                &directory,
+                plans,
+                single_directory,
+            )?);
         }
 
         for mut plan in ready {
@@ -878,6 +884,7 @@ impl ParquetDataCatalog {
         data_type: &CatalogDataType,
         directory: &str,
         plans: Vec<PlannedCatalogWrite>,
+        single_directory: bool,
     ) -> anyhow::Result<Vec<PlannedCatalogWrite>> {
         let plans = coalesce_overlapping_plans(plans)?;
         let mut remaining = Vec::new();
@@ -894,13 +901,16 @@ impl ParquetDataCatalog {
             }
         }
 
-        if remaining.is_empty() {
+        // A single write is checked at publication. Preflight all groups before any
+        // multi-file write, and always inspect bars for partially replayed rows.
+        let is_bar = *data_type == CatalogDataType::Data(NautilusDataType::Bar);
+        if remaining.is_empty() || (single_directory && remaining.len() == 1 && !is_bar) {
             return Ok(remaining);
         }
 
         let existing = self.get_directory_intervals(directory)?;
 
-        if *data_type == CatalogDataType::Data(NautilusDataType::Bar) {
+        if is_bar {
             let mut filtered = Vec::new();
 
             for plan in remaining {
@@ -922,10 +932,7 @@ impl ParquetDataCatalog {
             .map(|plan| (plan.start_ts, plan.end_ts))
             .collect::<Vec<_>>();
         check_new_intervals_disjoint(&existing, &intervals, || {
-            format!(
-                "Writing promoted groups for {directory} would create non-disjoint intervals. \
-                 Existing intervals: {existing:?}"
-            )
+            promotion_overlap_message(directory, &existing)
         })?;
 
         Ok(remaining)

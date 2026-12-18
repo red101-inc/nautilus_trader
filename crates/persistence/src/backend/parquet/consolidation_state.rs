@@ -50,9 +50,18 @@ pub(super) async fn begin(
     Ok(pending.created_by())
 }
 
-pub(super) async fn recover(store: &Arc<dyn ObjectStore>, directory: &Path) -> anyhow::Result<()> {
+/// Returns the listing only when no cleanup could have changed the directory.
+pub(super) async fn recover(
+    store: &Arc<dyn ObjectStore>,
+    directory: &Path,
+) -> anyhow::Result<Option<Vec<ObjectMeta>>> {
     let objects = store.list(Some(directory)).try_collect::<Vec<_>>().await?;
-    for (path, pending) in read_pending(store, &objects).await? {
+    let markers = read_pending(store, &objects).await?;
+    if markers.is_empty() {
+        return Ok(Some(objects));
+    }
+
+    for (path, pending) in markers {
         if pending.published(store, &objects).await? {
             for source in &pending.sources {
                 if source.path == pending.target {
@@ -68,7 +77,7 @@ pub(super) async fn recover(store: &Arc<dyn ObjectStore>, directory: &Path) -> a
         store.delete(&path).await?;
     }
 
-    Ok(())
+    Ok(None)
 }
 
 pub(super) async fn visible_objects(
@@ -307,7 +316,8 @@ mod tests {
         let expected = store.head(&target).await.unwrap();
         let objects = store.list(None).try_collect::<Vec<_>>().await.unwrap();
         let published = visible_objects(&store, objects).await.unwrap();
-        recover(&store, &target.parent().unwrap()).await.unwrap();
+        let listing = recover(&store, &target.parent().unwrap()).await.unwrap();
+        assert!(listing.is_none());
         let cleaned = store.list(None).try_collect::<Vec<_>>().await.unwrap();
 
         assert_eq!(unpublished, vec![original]);
