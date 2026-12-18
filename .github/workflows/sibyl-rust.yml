@@ -1,0 +1,50 @@
+name: Sibyl Nautilus CI
+
+on:
+  push:
+    branches: [v2.0.0rc10-hl-priority]
+  pull_request:
+    branches: [v2.0.0rc10-hl-priority]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    if: github.repository == 'red101-inc/nautilus_trader' && github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust and nextest versions
+        id: tools
+        run: |
+          echo "rust=$(bash scripts/rust-toolchain.sh)" >> "$GITHUB_OUTPUT"
+          echo "nextest=$(bash scripts/cargo-tool-version.sh cargo-nextest)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+          cache: false
+          rustflags: ""
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/v2.0.0rc10-hl-priority' }}
+
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-nextest@${{ steps.tools.outputs.nextest }}
+
+      - name: Run tests for the fork's Rust changes
+        run: |-
+          cargo nextest run --locked --profile ci --test-threads 4 --cargo-profile ci-pr --lib --tests \
+            -p nautilus-hyperliquid -p nautilus-execution -p nautilus-live \
+            --features nautilus-live/test-support
