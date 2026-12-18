@@ -81,7 +81,7 @@ use nautilus_common::cache::fifo::FifoCache;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
-    enums::{OrderStatus, OrderType},
+    enums::{OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled, OrderRejected,
         OrderTriggered, OrderUpdated,
@@ -181,7 +181,7 @@ impl ModifyChain {
 /// for `OrderAccepted`, `OrderTriggered`, and `OrderFilled` emissions, and
 /// carries the GH-3827 cancel-replace state (`cached_venue_order_ids` and
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
-/// `released_cancels` until the WebSocket consumer loop applies them. A rejection
+/// `released_cancels` until the WebSocket consumer loop applies them. An IOC or rejection
 /// with undispatched fills waits for them, then releases the unfilled remainder
 /// through the same cancel queue. Fill totals are retained per venue order ID so
 /// fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
@@ -245,7 +245,7 @@ pub struct WsDispatchState {
     /// `OrderContext::quantity` to decide when to clean up tracked state.
     pub order_filled_qty: DashMap<ClientOrderId, Quantity>,
     order_filled_qty_by_venue: Mutex<AHashMap<ClientOrderId, AHashMap<VenueOrderId, Quantity>>>,
-    pending_rejections: Mutex<AHashMap<ClientOrderId, OrderStatusReport>>,
+    pending_terminals: Mutex<AHashMap<ClientOrderId, OrderStatusReport>>,
     /// Corrective reduce queued by the cancel-replace promotion, keyed by
     /// client order id. Drained by the WS loop.
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
@@ -271,7 +271,7 @@ impl Default for WsDispatchState {
             buffered_fills: DashMap::new(),
             order_filled_qty: DashMap::new(),
             order_filled_qty_by_venue: Mutex::new(AHashMap::new()),
-            pending_rejections: Mutex::new(AHashMap::new()),
+            pending_terminals: Mutex::new(AHashMap::new()),
             pending_corrective: DashMap::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
@@ -320,7 +320,7 @@ impl WsDispatchState {
     ) {
         self.pending_submission_rejections
             .entry(client_order_id)
-            .and_modify(|pending| retain_rejection_report(pending, &report))
+            .and_modify(|pending| retain_terminal_report(pending, &report))
             .or_insert(report);
     }
 
@@ -707,7 +707,7 @@ impl WsDispatchState {
         self.order_filled_qty_by_venue
             .lock()
             .remove(client_order_id);
-        self.pending_rejections.lock().remove(client_order_id);
+        self.pending_terminals.lock().remove(client_order_id);
     }
 
     fn evict_if_full(&self, set: &DashSet<ClientOrderId>) {
@@ -975,23 +975,22 @@ pub fn dispatch_order_fill(
         return DispatchOutcome::Tracked;
     }
 
-    release_rejection_after_fill(client_order_id, state);
+    release_terminal_after_fill(client_order_id, state);
     DispatchOutcome::Tracked
 }
 
-fn release_rejection_after_fill(client_order_id: ClientOrderId, state: &WsDispatchState) {
-    let mut pending = state.pending_rejections.lock();
+fn release_terminal_after_fill(client_order_id: ClientOrderId, state: &WsDispatchState) {
+    let mut pending = state.pending_terminals.lock();
 
-    let Some(rejection) = pending.get(&client_order_id) else {
+    let Some(report) = pending.get(&client_order_id) else {
         return;
     };
 
-    if filled_qty_for_venue(state, client_order_id, rejection.venue_order_id) < rejection.filled_qty
-    {
+    if filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty {
         return;
     }
 
-    let mut canceled = rejection.clone();
+    let mut canceled = report.clone();
     pending.remove(&client_order_id);
     drop(pending);
     canceled.order_status = OrderStatus::Canceled;
@@ -1385,6 +1384,14 @@ fn handle_canceled(
         return DispatchOutcome::Skip;
     }
 
+    if context.time_in_force == TimeInForce::Ioc
+        && report.order_status == OrderStatus::Canceled
+        && report.filled_qty < report.quantity
+        && defer_until_fills(report, client_order_id, state)
+    {
+        return DispatchOutcome::Skip;
+    }
+
     if !claim_terminal_order(client_order_id, state, report.order_status) {
         return DispatchOutcome::Skip;
     }
@@ -1480,23 +1487,8 @@ fn handle_rejected(
         return DispatchOutcome::Skip;
     }
 
-    {
-        // Check and park atomically so the final fill cannot miss the pending rejection
-        let mut pending = state.pending_rejections.lock();
-        if !report.filled_qty.is_zero()
-            && filled_qty_for_venue(state, client_order_id, report.venue_order_id)
-                < report.filled_qty
-        {
-            pending
-                .entry(client_order_id)
-                .and_modify(|pending| retain_rejection_report(pending, report))
-                .or_insert_with(|| report.clone());
-            return DispatchOutcome::Skip;
-        }
-
-        if pending.contains_key(&client_order_id) {
-            return DispatchOutcome::Skip;
-        }
+    if defer_until_fills(report, client_order_id, state) {
+        return DispatchOutcome::Skip;
     }
 
     if !report.filled_qty.is_zero()
@@ -1533,7 +1525,27 @@ fn handle_rejected(
     DispatchOutcome::Tracked
 }
 
-fn retain_rejection_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
+fn defer_until_fills(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+) -> bool {
+    // Check and park atomically so the last fill cannot miss the pending report
+    let mut pending = state.pending_terminals.lock();
+    if !report.filled_qty.is_zero()
+        && filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty
+    {
+        pending
+            .entry(client_order_id)
+            .and_modify(|pending| retain_terminal_report(pending, report))
+            .or_insert_with(|| report.clone());
+        return true;
+    }
+
+    pending.contains_key(&client_order_id)
+}
+
+fn retain_terminal_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
     if report.venue_order_id != pending.venue_order_id || report.filled_qty >= pending.filled_qty {
         *pending = report.clone();
     }
@@ -1720,7 +1732,7 @@ mod tests {
         });
 
         let timeout = Duration::from_secs(5);
-        wait_until(|| state.pending_rejections.is_locked(), timeout);
+        wait_until(|| state.pending_terminals.is_locked(), timeout);
         let mut last = first;
         last.trade_id = TradeId::new("T-RACE-2");
         last.last_qty = Quantity::from("0.00002");

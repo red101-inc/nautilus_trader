@@ -50,7 +50,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
+    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -4976,7 +4976,21 @@ fn handle_execution_report(
     ts_init: UnixNanos,
 ) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
     match report {
-        ExecutionReport::Order(order_report) => {
+        ExecutionReport::Order(mut order_report) => {
+            // Hyperliquid marks a partially executed IOC as filled with the canceled
+            // remainder in sz. The update can omit the submitted time in force.
+            if order_report.order_status == OrderStatus::Filled
+                && !order_report.filled_qty.is_zero()
+                && order_report.filled_qty < order_report.quantity
+                && let Some(id) = order_report.client_order_id
+                && let Some(context) = dispatch_state.lookup_context(&id)
+                && context.time_in_force == TimeInForce::Ioc
+                && context.quantity == order_report.quantity
+            {
+                order_report.order_status = OrderStatus::Canceled;
+                order_report.cancel_reason = Some("Unfilled remainder canceled".to_string());
+            }
+
             let is_filled_marker = matches!(order_report.order_status, OrderStatus::Filled);
             let is_terminal = order_report.order_status.is_closed();
             let client_order_id = order_report.client_order_id;
@@ -7743,6 +7757,139 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(_))
         ));
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for("O-HER-FILL")), None);
+    }
+
+    #[rstest]
+    #[case::before_fills(0)]
+    #[case::between_fills(1)]
+    #[case::after_fills(2)]
+    fn test_ioc_filled_marker_cancels_only_after_reported_fills(#[case] before: usize) {
+        let ws = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending = FifoCache::new();
+        let cid = ClientOrderId::new("O-IOC-PARTIAL");
+        let cloid = cloid_for(cid.as_str());
+        let mut context = test_context(cid);
+        context.time_in_force = TimeInForce::Ioc;
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("111"));
+        ws.cache_cloid_mapping(cloid, cid);
+        assert_eq!(
+            http.get_or_generate_client_order_id_cloid(cid).to_hex(),
+            cloid.as_str()
+        );
+
+        // Order updates can omit the time in force
+        let mut marker = make_status_report(Some(cid.as_str()), "111", OrderStatus::Filled);
+        marker.filled_qty = Quantity::from("0.00006");
+        let fills = [("1", "0.00004"), ("2", "0.00002")].map(|(trade, qty)| {
+            make_fill_report_with_qty(Some(cid.as_str()), "111", trade, Quantity::from(qty))
+        });
+
+        let mut deliver = |report| {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws,
+                &http,
+                &mut pending,
+                UnixNanos::default(),
+            );
+        };
+
+        for fill in &fills[..before] {
+            deliver(ExecutionReport::Fill(fill.clone()));
+        }
+
+        for _ in 0..2 {
+            deliver(ExecutionReport::Order(marker.clone()));
+        }
+
+        for fill in &fills[before..] {
+            assert_eq!(ws.get_cloid_mapping(&cloid), Some(cid));
+            assert!(state.lookup_context(&cid).is_some());
+            assert!(futures_util::FutureExt::now_or_never(state.recv_released_cancels()).is_none());
+            deliver(ExecutionReport::Fill(fill.clone()));
+            deliver(ExecutionReport::Fill(fill.clone()));
+        }
+
+        if let Some(released) = futures_util::FutureExt::now_or_never(state.recv_released_cancels())
+        {
+            assert_eq!(released.len(), 1);
+            for report in released {
+                deliver(ExecutionReport::Order(report));
+            }
+        }
+        deliver(ExecutionReport::Order(marker));
+
+        let events = drain_events(&mut rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ExecutionEvent::Order(OrderEventAny::Filled(first)),
+                ExecutionEvent::Order(OrderEventAny::Filled(last)),
+                ExecutionEvent::Order(OrderEventAny::Canceled(cancel)),
+            ] if first.trade_id == fills[0].trade_id && last.trade_id == fills[1].trade_id
+                && cancel.client_order_id == cid && cancel.venue_order_id == Some(fills[1].venue_order_id)
+        ));
+        assert!(state.lookup_context(&cid).is_none());
+        assert_eq!(ws.get_cloid_mapping(&cloid), None);
+        assert_eq!(http.cached_client_order_id_cloid(&cid), None);
+    }
+
+    #[rstest]
+    #[case::full(TimeInForce::Ioc, "111", "0.0001")]
+    #[case::missing_size(TimeInForce::Ioc, "111", "0")]
+    #[case::other_leg(TimeInForce::Ioc, "222", "0.00004")]
+    #[case::gtc(TimeInForce::Gtc, "111", "0.00004")]
+    fn test_fill_marker_preserves_unconfirmed_order(
+        #[case] tif: TimeInForce,
+        #[case] venue: &str,
+        #[case] reported: &str,
+    ) {
+        let ws = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-MARKER");
+        let mut context = test_context(cid);
+        context.time_in_force = tif;
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("111"));
+        let mut marker = make_status_report(Some(cid.as_str()), venue, OrderStatus::Filled);
+        marker.filled_qty = Quantity::from(reported);
+        let mut pending = FifoCache::new();
+
+        for report in [
+            ExecutionReport::Order(marker),
+            ExecutionReport::Fill(make_fill_report_with_qty(
+                Some(cid.as_str()),
+                "111",
+                "1",
+                Quantity::from("0.00004"),
+            )),
+        ] {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws,
+                &http,
+                &mut pending,
+                UnixNanos::default(),
+            );
+        }
+        assert!(matches!(
+            drain_events(&mut rx).as_slice(),
+            [ExecutionEvent::Order(OrderEventAny::Filled(_))]
+        ));
+        assert!(futures_util::FutureExt::now_or_never(state.recv_released_cancels()).is_none());
+        assert!(state.lookup_context(&cid).is_some());
     }
 
     #[rstest]
