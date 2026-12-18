@@ -15,6 +15,8 @@
 
 //! Interval coverage and missing-interval checks for the Parquet catalog.
 
+use object_store::ObjectMeta;
+
 use super::{
     ParquetDataCatalog, extract_bar_type_instrument_id, parse_filename_timestamps,
     query::is_parquet_bar_prefix, query_interval_diff, urisafe_instrument_id,
@@ -360,11 +362,14 @@ impl ParquetDataCatalog {
     /// ```
     pub fn get_directory_intervals(&self, directory: &str) -> anyhow::Result<Vec<(u64, u64)>> {
         // `list_objects` encodes the prefix itself
-        let list_result = self.list_objects(&self.object_store_path(directory)?)?;
+        let objects = self.list_objects(&self.object_store_path(directory)?)?;
+        Ok(Self::intervals_from_objects(objects))
+    }
 
+    pub(super) fn intervals_from_objects(objects: Vec<ObjectMeta>) -> Vec<(u64, u64)> {
         let mut intervals = Vec::new();
 
-        for object in list_result {
+        for object in objects {
             let path_str = object.location.to_string();
             if path_str.ends_with(".parquet")
                 && let Some(interval) = parse_filename_timestamps(&path_str)
@@ -375,7 +380,7 @@ impl ParquetDataCatalog {
 
         intervals.sort_by_key(|&(start, _)| start);
 
-        Ok(intervals)
+        intervals
     }
 }
 

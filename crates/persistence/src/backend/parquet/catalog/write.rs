@@ -34,7 +34,8 @@ use super::{
 };
 use crate::{
     backend::parquet::{
-        intervals::check_new_intervals_disjoint, io::write_batches_to_object_store_create,
+        intervals::{check_new_intervals_disjoint, promotion_overlap_message},
+        io::write_batches_to_object_store_create,
         paths::catalog_filename,
     },
     common::metadata::record_batch_ts_init_range,
@@ -537,13 +538,22 @@ impl ParquetDataCatalog {
         data_description: Option<&str>,
         replay_identity: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
-        self.recover_consolidation(&self.to_object_path(directory)?)?;
+        // When recovery leaves the directory unchanged, its listing covers the
+        // target and all other intervals. Create-only writes resolve same-path races.
+        let listing = self
+            .recover_consolidation(&self.to_object_path(directory)?)?
+            .filter(|_| replay_identity.is_some());
         let filename = catalog_filename(start_ts, end_ts, replay_identity);
 
         let path = PathBuf::from(directory).join(&filename);
         let object_path = self.to_object_path(&path.to_string_lossy())?;
 
-        if self.file_exists(&path.to_string_lossy())? {
+        let exists = match &listing {
+            Some(objects) => objects.iter().any(|object| object.location == object_path),
+            None => self.file_exists(&path.to_string_lossy())?,
+        };
+
+        if exists {
             log::info!(
                 "{file_label} {} already exists, skipping write",
                 path.display()
@@ -552,11 +562,18 @@ impl ParquetDataCatalog {
         }
 
         if !skip_disjoint_check {
-            let current_intervals = self.get_directory_intervals(directory)?;
+            let current_intervals = match listing {
+                Some(objects) => Self::intervals_from_objects(objects),
+                None => self.get_directory_intervals(directory)?,
+            };
             check_new_intervals_disjoint(
                 &current_intervals,
                 &[(start_ts.as_u64(), end_ts.as_u64())],
                 || {
+                    if replay_identity.is_some() {
+                        return promotion_overlap_message(directory, &current_intervals);
+                    }
+
                     format!(
                         "Writing file {filename} with interval ({start_ts}, {end_ts}) would \
                          create non-disjoint intervals. Existing intervals: {current_intervals:?}"
@@ -952,6 +969,7 @@ mod tests {
     struct CreateRaceStore {
         inner: InMemory,
         create_calls: AtomicUsize,
+        list_calls: AtomicUsize,
         already_exists: bool,
         fail_head: AtomicBool,
     }
@@ -1019,6 +1037,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.list(prefix)
         }
 
@@ -1090,10 +1109,13 @@ mod tests {
     }
 
     #[rstest]
-    fn promotion_accepts_already_exists_after_head_miss() {
+    #[case::checked(false)]
+    #[case::unchecked(true)]
+    fn promotion_accepts_already_exists_after_head_miss(#[case] skip_disjoint_check: bool) {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(false),
         });
@@ -1124,7 +1146,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 &[batch],
-                true,
+                skip_disjoint_check,
                 "Promoted file",
                 None,
                 Some("racing-replay"),
@@ -1132,6 +1154,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(object_store.create_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(object_store.list_calls.load(Ordering::Relaxed), 1);
     }
 
     #[rstest]
@@ -1139,6 +1162,7 @@ mod tests {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
             already_exists: false,
             fail_head: AtomicBool::new(false),
         });
@@ -1196,6 +1220,7 @@ mod tests {
             object_store: Arc::new(CreateRaceStore {
                 inner: InMemory::new(),
                 create_calls: AtomicUsize::new(0),
+                list_calls: AtomicUsize::new(0),
                 already_exists: true,
                 fail_head: AtomicBool::new(fail_head),
             }),
@@ -1221,6 +1246,7 @@ mod tests {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(true),
         });
@@ -1281,6 +1307,7 @@ mod tests {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(false),
         });
