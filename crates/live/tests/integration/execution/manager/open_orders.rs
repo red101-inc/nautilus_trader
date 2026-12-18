@@ -2547,8 +2547,13 @@ async fn test_check_open_orders_open_only_defers_recent_queries_and_activity() {
 }
 
 #[rstest]
+#[case::tracked(true, 0)]
+#[case::restored(false, 1)]
 #[tokio::test]
-async fn test_check_open_orders_open_only_missing_venue_order_does_not_reject() {
+async fn test_check_open_orders_open_only_missing_venue_order_does_not_reject(
+    #[case] tracked: bool,
+    #[case] expected_queries: usize,
+) {
     let config = ExecutionManagerConfig {
         open_check_threshold_ns: DurationNanos::ZERO,
         open_check_missing_retries: 1,
@@ -2566,9 +2571,14 @@ async fn test_check_open_orders_open_only_missing_venue_order_does_not_reject() 
         "10.0",
         "100.0",
     );
+    let client_order_id = order.client_order_id();
     let submitted = TestOrderEventStubs::submitted(&order, test_account_id());
     ctx.add_order(order);
     ctx.cache.borrow_mut().update_order(&submitted).unwrap();
+
+    if tracked {
+        ctx.manager.register_inflight(client_order_id, UUID4::new());
+    }
 
     let mock_client = MockExecutionClient::new(vec![]);
     let clients: Vec<&dyn ExecutionClient> = vec![&mock_client];
@@ -2576,8 +2586,8 @@ async fn test_check_open_orders_open_only_missing_venue_order_does_not_reject() 
     let events = ctx.manager.check_open_orders(&clients).await;
 
     assert!(events.is_empty());
-    assert_eq!(mock_client.order_report_query_count.get(), 0);
-    let cached_order = ctx.get_order(&ClientOrderId::from("O-OPEN-ONLY")).unwrap();
+    assert_eq!(mock_client.order_report_query_count.get(), expected_queries);
+    let cached_order = ctx.get_order(&client_order_id).unwrap();
     assert_eq!(cached_order.status(), OrderStatus::Submitted);
 }
 

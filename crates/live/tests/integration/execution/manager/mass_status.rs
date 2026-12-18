@@ -4962,6 +4962,7 @@ async fn test_reconcile_pending_update_working_report(
     #[case] status: OrderStatus,
     #[case] filled_qty: &str,
     #[case] changed: bool,
+    #[values(true, false)] tracked: bool,
 ) {
     let mut ctx = TestContext::new();
     ctx.add_instrument(test_instrument());
@@ -4976,6 +4977,12 @@ async fn test_reconcile_pending_update_working_report(
         vid,
     );
     ctx.add_order(order);
+
+    // Dispatch registers the amendment in memory. Restoring the order alone does not.
+    if tracked {
+        ctx.manager.register_inflight(cid, UUID4::new());
+    }
+
     let mut report = create_order_report(
         Some(cid),
         vid,
@@ -5018,8 +5025,17 @@ async fn test_reconcile_pending_update_working_report(
         assert_eq!(after.quantity(), Quantity::from("3"));
         assert_eq!(after.price(), Some(Price::from("3100.00")));
     } else {
-        assert!(result.events.is_empty());
-        assert_eq!(after.status(), OrderStatus::PendingUpdate);
+        if tracked {
+            assert!(result.events.is_empty());
+            assert_eq!(after.status(), OrderStatus::PendingUpdate);
+        } else {
+            assert!(matches!(
+                result.events.as_slice(),
+                [OrderEventAny::ModifyRejected(_)]
+            ));
+            assert_eq!(after.status(), OrderStatus::Accepted);
+        }
+
         assert_eq!(after.quantity(), Quantity::from("1"));
         assert_eq!(after.price(), Some(Price::from("3000.00")));
     }
