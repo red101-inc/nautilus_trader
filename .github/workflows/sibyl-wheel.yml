@@ -17,7 +17,7 @@ jobs:
     if: >-
       github.repository == 'red101-inc/nautilus_trader' &&
       (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-    runs-on: nscloud-ubuntu-24.04-amd64-32x64
+    runs-on: nscloud-ubuntu-24.04-amd64-16x32
     timeout-minutes: 120
     env:
       MANYLINUX_IMAGE: >-
