@@ -1,0 +1,76 @@
+name: Sibyl CodeQL
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    - cron: "12 12 * * 5"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sibyl-codeql-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    if: >-
+      github.repository == 'red101-inc/nautilus_trader' &&
+      (github.event_name != 'push' || github.ref_protected ||
+       github.ref_name == github.event.repository.default_branch) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      languages: ${{ steps.select.outputs.languages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+
+      - name: Select CodeQL languages
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |-
+          # Compare the entire merge against its base. Missing history and unknown paths require a full scan.
+          languages='["javascript-typescript","python","rust"]'
+          if [[ -n "$BASE" ]] && git diff --quiet --no-renames "$BASE" HEAD -- . \
+            ':(exclude,glob).github/workflows/*.yml' ':(exclude,glob).github/workflows/*.yaml' \
+            ':(exclude).github/actionlint.yaml' \
+            ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' ':(exclude,glob)docs/**/*.py' \
+            ':(exclude,glob)examples/**/*.py' ':(exclude,glob)python/**/*.py' ':(exclude,glob)python/**/*.pyi'; then
+            languages='["javascript-typescript","python"]'
+          fi
+          echo "languages=$languages" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    needs: scope
+    runs-on: nscloud-ubuntu-24.04-amd64-16x32
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.scope.outputs.languages) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
