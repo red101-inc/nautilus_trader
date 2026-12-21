@@ -91,8 +91,8 @@ use nautilus_model::{
         OrderSubmitted, OrderUpdated,
     },
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
-        VenueOrderId,
+        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, StrategyId,
+        Symbol, TradeId, TraderId, VenueOrderId,
     },
     instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
     orders::{
@@ -9254,6 +9254,719 @@ async fn test_query_order_unknown_returns_silently() {
         "unknownOid must not emit an order status report",
     );
 
+    client.disconnect().await.unwrap();
+}
+
+const NONCE_ANCHOR_OID: u64 = 800_001;
+const NONCE_CLOSE_OID: u64 = 800_002;
+const HOUR_MS: u64 = 3_600_000;
+const NONCE_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_NONCE_EXPIRY";
+
+fn realtime_ms() -> u64 {
+    get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000
+}
+
+fn ms_to_nanos(ms: u64) -> UnixNanos {
+    UnixNanos::from(ms * 1_000_000)
+}
+
+fn nonce_recovery_submitted(init: OrderInitialized, submitted_ms: u64) -> OrderAny {
+    let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+    order
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            AccountId::from("HYPERLIQUID-001"),
+            UUID4::new(),
+            ms_to_nanos(submitted_ms),
+            ms_to_nanos(submitted_ms),
+        )))
+        .unwrap();
+    order
+}
+
+// A reduce-only IOC whose submit outcome never arrived
+fn nonce_recovery_order(kind: &str, submitted_ms: u64) -> OrderAny {
+    let mut init = OrderInitialized::from(&make_limit_order("O-NONCE-CLOSE"));
+    init.order_side = OrderSide::Sell;
+    init.quantity = Quantity::from("0.00100");
+    init.time_in_force = TimeInForce::Ioc;
+    init.reduce_only = true;
+    init.price = Some(Price::from("85000.00"));
+
+    match kind {
+        "market" => {
+            init.order_type = OrderType::Market;
+            init.price = None;
+        }
+        "spawned" => {
+            init.order_type = OrderType::Market;
+            init.price = None;
+            init.client_order_id = ClientOrderId::from("O-NONCE-CLOSE-E-1");
+            init.exec_algorithm_id = Some(ExecAlgorithmId::from("TWAP"));
+            init.exec_spawn_id = Some(ClientOrderId::from("O-NONCE-CLOSE"));
+        }
+        "limit" => {}
+        "gtc" => init.time_in_force = TimeInForce::Gtc,
+        "not_reduce_only" => init.reduce_only = false,
+        "contingent" => {
+            init.contingency_type = Some(ContingencyType::Oco);
+            init.linked_order_ids = Some(vec![ClientOrderId::from("O-NONCE-SIBLING")]);
+        }
+        other => panic!("unknown order kind {other}"),
+    }
+
+    nonce_recovery_submitted(init, submitted_ms)
+}
+
+// The filled order that opened the position, known locally before the close was submitted
+fn nonce_anchor_order(filled_ms: u64) -> OrderAny {
+    let mut init = OrderInitialized::from(&make_limit_order("O-NONCE-OPEN"));
+    init.quantity = Quantity::from("0.00100");
+    init.price = Some(Price::from("90000.00"));
+    let mut order = nonce_recovery_submitted(init, filled_ms - 1_000);
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let venue_order_id = VenueOrderId::from(NONCE_ANCHOR_OID.to_string().as_str());
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            venue_order_id,
+            account_id,
+            UUID4::new(),
+            ms_to_nanos(filled_ms - 500),
+            ms_to_nanos(filled_ms - 500),
+            false,
+        )))
+        .unwrap();
+    order
+        .apply(OrderEventAny::Filled(OrderFilled::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            venue_order_id,
+            account_id,
+            TradeId::new("nonce-anchor-1"),
+            OrderSide::Buy,
+            OrderType::Limit,
+            Quantity::from("0.00100"),
+            Price::from("90000.00"),
+            Currency::USD(),
+            LiquiditySide::Taker,
+            UUID4::new(),
+            ms_to_nanos(filled_ms),
+            ms_to_nanos(filled_ms),
+            false,
+            None,
+            Some(Money::from("0.01 USDC")),
+            None,
+        )))
+        .unwrap();
+    order
+}
+
+fn nonce_history_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Value {
+    let mut row = historical_order("BTC", oid);
+    row["order"]["side"] = json!(side);
+    row["order"]["timestamp"] = json!(ts_ms);
+    row["order"]["cloid"] = json!(cloid);
+    row["order"]["origSz"] = json!("0.00100");
+    row["status"] = json!("filled");
+    row["statusTimestamp"] = json!(ts_ms + 1);
+    row
+}
+
+fn nonce_fill_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Value {
+    let mut fill = user_fill("BTC", oid);
+    fill["side"] = json!(side);
+    fill["time"] = json!(ts_ms);
+    fill["sz"] = json!("0.00100");
+    fill["cloid"] = json!(cloid);
+    fill
+}
+
+fn nonce_clearinghouse(time_ms: Option<u64>, szi: Option<&str>) -> Value {
+    let positions: Vec<Value> = szi
+        .map(|szi| {
+            json!({
+                "type": "oneWay",
+                "position": {
+                    "coin": "BTC",
+                    "cumFunding": {"allTime": "0", "sinceChange": "0", "sinceOpen": "0"},
+                    "entryPx": "90000.0",
+                    "leverage": {"type": "cross", "value": 5},
+                    "liquidationPx": null,
+                    "marginUsed": "18.0",
+                    "maxLeverage": 40,
+                    "positionValue": "90.0",
+                    "returnOnEquity": "0",
+                    "szi": szi,
+                    "unrealizedPnl": "0"
+                }
+            })
+        })
+        .into_iter()
+        .collect();
+    let mut state = json!({
+        "marginSummary": {
+            "accountValue": "10000.0",
+            "totalMarginUsed": "0.0",
+            "totalNtlPos": "0.0",
+            "totalRawUsd": "10000.0"
+        },
+        "crossMarginSummary": {
+            "accountValue": "10000.0",
+            "totalMarginUsed": "0.0",
+            "totalNtlPos": "0.0",
+            "totalRawUsd": "10000.0"
+        },
+        "crossMaintenanceMarginUsed": "0.0",
+        "withdrawable": "10000.0",
+        "assetPositions": positions,
+    });
+
+    if let Some(time_ms) = time_ms {
+        state["time"] = json!(time_ms);
+    }
+    state
+}
+
+struct NonceRecoveryVenue {
+    now_ms: u64,
+    anchor_cloid: String,
+    close_cloid: String,
+    history: Vec<Value>,
+    fills: Vec<Value>,
+}
+
+// Venue state after the strategy closed the position with another order following an
+// unacknowledged reduce-only IOC
+fn nonce_recovery_venue(submitted_ms: u64) -> NonceRecoveryVenue {
+    let anchor_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-OPEN")).to_hex();
+    let close_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-RETRY")).to_hex();
+    let opened_ms = submitted_ms - 2 * HOUR_MS;
+    let closed_ms = submitted_ms + 60_000;
+
+    NonceRecoveryVenue {
+        now_ms: realtime_ms(),
+        history: vec![
+            nonce_history_row(NONCE_CLOSE_OID, Some(&close_cloid), "A", closed_ms),
+            nonce_history_row(NONCE_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms),
+        ],
+        fills: vec![
+            nonce_fill_row(NONCE_CLOSE_OID, Some(&close_cloid), "A", closed_ms + 1),
+            nonce_fill_row(NONCE_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms + 1),
+        ],
+        anchor_cloid,
+        close_cloid,
+    }
+}
+
+async fn install_nonce_recovery_venue(state: &TestServerState, venue: &NonceRecoveryVenue) {
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.order_status_response.lock().await = None;
+    *state.perp_clearinghouse_response.lock().await =
+        Some(nonce_clearinghouse(Some(venue.now_ms), None));
+    *state.historical_orders_response.lock().await = Some(json!(venue.history));
+    *state.user_fills_response.lock().await = Some(json!(venue.fills));
+}
+
+// Builds the client with orders routed the way a strategy submit without an explicit client ID
+// reaches the engine, which claims the routed client in the cache
+async fn nonce_recovery_client(
+    state: TestServerState,
+    orders: &[OrderAny],
+    register_context: bool,
+    target_client_id: ClientId,
+) -> (
+    HyperliquidExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+    ExecutionEngine,
+) {
+    let addr = start_mock_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    for (index, order) in orders.iter().enumerate() {
+        let coid = order.client_order_id();
+        let client_id = if index == 0 {
+            target_client_id
+        } else {
+            *HYPERLIQUID_CLIENT_ID
+        };
+        let mut cache = cache.borrow_mut();
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache.claim_order_clients(&[(coid, client_id)]).unwrap();
+
+        if let Some(venue_order_id) = order.venue_order_id() {
+            cache
+                .add_venue_order_id(&coid, &venue_order_id, false)
+                .unwrap();
+        }
+    }
+
+    if register_context {
+        client
+            .ws_dispatch_state()
+            .register_context(OrderContext::from(&orders[0]));
+    }
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let engine = ExecutionEngine::new(clock, cache.clone(), None);
+    (client, rx, cache, engine)
+}
+
+fn routed_query_order_cmd(order: &OrderAny) -> QueryOrder {
+    QueryOrder::new(
+        order.trader_id(),
+        None,
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn apply_nonce_query_events(
+    engine: &mut ExecutionEngine,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    let mut events = Vec::new();
+
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
+            ExecutionEvent::Order(event) => {
+                engine.process(&event);
+                events.push(event);
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+async fn run_nonce_query(
+    client: &HyperliquidExecutionClient,
+    order: &OrderAny,
+    engine: &mut ExecutionEngine,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    client.query_order(routed_query_order_cmd(order)).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    apply_nonce_query_events(engine, rx)
+}
+
+fn assert_nonce_rejected(cache: &Cache, events: &[OrderEventAny], coid: ClientOrderId) {
+    let rejections: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Rejected(rejected) => Some(rejected),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rejections.len(), 1, "events: {events:?}");
+    assert_eq!(rejections[0].client_order_id, coid);
+    assert_eq!(rejections[0].reason.as_str(), NONCE_EXPIRY_REASON);
+    assert!(rejections[0].reconciliation);
+    assert!(!rejections[0].due_post_only);
+
+    let order = cache.order(&coid).unwrap();
+    assert_eq!(order.status(), OrderStatus::Rejected);
+    assert!(order.venue_order_id().is_none());
+    assert!(order.filled_qty().is_zero());
+}
+
+fn assert_nonce_unresolved(cache: &Cache, events: &[OrderEventAny], coid: ClientOrderId) {
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, OrderEventAny::Rejected(_))),
+        "events: {events:?}"
+    );
+    assert_eq!(cache.order(&coid).unwrap().status(), OrderStatus::Submitted);
+}
+
+#[rstest]
+#[case::market("market", true, false)]
+#[case::limit("limit", true, false)]
+#[case::spawned_child("spawned", true, false)]
+#[case::restored_without_context("market", false, false)]
+#[case::capped_history_reaching_back("market", true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
+    #[case] kind: &str,
+    #[case] register_context: bool,
+    #[case] capped: bool,
+) {
+    let submitted_ms = realtime_ms() - 50 * HOUR_MS;
+    let mut venue = nonce_recovery_venue(submitted_ms);
+
+    if capped {
+        // Other instruments fill the recent rows; the oldest rows predate the submit
+        let mut order = historical_order("ETH", 800_009);
+        order["statusTimestamp"] = json!(submitted_ms + 120_000);
+        order["order"]["timestamp"] = json!(submitted_ms + 120_000);
+        let mut fill = user_fill("ETH", 800_009);
+        fill["time"] = json!(submitted_ms + 120_000);
+        venue.history.splice(0..0, vec![order; 1_998]);
+        venue.fills.splice(0..0, vec![fill; 1_998]);
+    }
+    let state = TestServerState::default();
+    install_nonce_recovery_venue(&state, &venue).await;
+    let order = nonce_recovery_order(kind, submitted_ms);
+    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        register_context,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+    state.info_requests.lock().await.clear();
+
+    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+
+    assert_nonce_rejected(&cache.borrow(), &events, coid);
+    let requests = state.info_requests.lock().await.clone();
+    let kinds: Vec<_> = requests
+        .iter()
+        .map(|request| request["type"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "frontendOpenOrders",
+            "orderStatus",
+            "clearinghouseState",
+            "frontendOpenOrders",
+            "userFills",
+            "historicalOrders",
+        ]
+    );
+    let user = &requests[0]["user"];
+    assert!(requests.iter().all(|request| &request["user"] == user));
+    assert!(requests.iter().all(|request| request.get("dex").is_none()));
+    assert_eq!(
+        requests[1]["oid"],
+        json!(Cloid::from_client_order_id(coid).to_hex())
+    );
+
+    // The engine closed the order, so later queries leave it untouched
+    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+    assert!(events.is_empty(), "events: {events:?}");
+    assert_eq!(
+        cache.borrow().order(&coid).unwrap().status(),
+        OrderStatus::Rejected
+    );
+    assert_eq!(state.exchange_request_count.lock().await.clone(), 0);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::nonce_window_open("nonce_window_open")]
+#[case::venue_time_missing("venue_time_missing")]
+#[case::venue_time_before_expiry("venue_time_before_expiry")]
+#[case::local_clock_skew("local_clock_skew")]
+#[case::position_open("position_open")]
+#[case::open_order_on_instrument("open_order_on_instrument")]
+#[case::open_orders_unrecognized("open_orders_unrecognized")]
+#[case::open_search_failed("open_search_failed")]
+#[case::order_status_unrecognized("order_status_unrecognized")]
+#[case::history_contains_order("history_contains_order")]
+#[case::fills_contain_order("fills_contain_order")]
+#[case::fill_without_order("fill_without_order")]
+#[case::fill_order_without_cloid("fill_order_without_cloid")]
+#[case::fill_cloid_conflict("fill_cloid_conflict")]
+#[case::history_cloid_conflict("history_cloid_conflict")]
+#[case::history_cloid_unrecognized("history_cloid_unrecognized")]
+#[case::history_capped("history_capped")]
+#[case::fills_capped("fills_capped")]
+#[case::history_future_timestamp("history_future_timestamp")]
+#[case::fill_future_timestamp("fill_future_timestamp")]
+#[case::anchor_missing_from_history("anchor_missing_from_history")]
+#[case::anchor_cloid_mismatch("anchor_cloid_mismatch")]
+#[case::anchor_missing_from_fills("anchor_missing_from_fills")]
+#[case::anchor_after_submit("anchor_after_submit")]
+#[case::no_anchor_order("no_anchor_order")]
+#[case::history_request_failed("history_request_failed")]
+#[case::fills_request_failed("fills_request_failed")]
+#[case::other_client("other_client")]
+#[case::gtc("gtc")]
+#[case::not_reduce_only("not_reduce_only")]
+#[case::contingent("contingent")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
+    #[case] scenario: &str,
+) {
+    let submitted_ms = realtime_ms()
+        - if scenario == "nonce_window_open" {
+            47 * HOUR_MS
+        } else {
+            50 * HOUR_MS
+        };
+    let mut venue = nonce_recovery_venue(submitted_ms);
+    let target_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-CLOSE")).to_hex();
+    let mut clearinghouse = nonce_clearinghouse(Some(venue.now_ms), None);
+    let mut open_orders = json!([]);
+    let mut order_status = None;
+    let state = TestServerState::default();
+    let kind = match scenario {
+        "gtc" | "not_reduce_only" | "contingent" => scenario,
+        _ => "market",
+    };
+    let mut anchor = Some(nonce_anchor_order(submitted_ms - 2 * HOUR_MS));
+    let mut client_id = *HYPERLIQUID_CLIENT_ID;
+
+    match scenario {
+        "venue_time_missing" => clearinghouse = nonce_clearinghouse(None, None),
+        "venue_time_before_expiry" => {
+            clearinghouse = nonce_clearinghouse(Some(submitted_ms + 48 * HOUR_MS), None);
+        }
+        "local_clock_skew" => {
+            clearinghouse = nonce_clearinghouse(Some(venue.now_ms + 2 * HOUR_MS), None);
+        }
+        "position_open" => {
+            clearinghouse = nonce_clearinghouse(Some(venue.now_ms), Some("-0.001"));
+        }
+        "open_order_on_instrument" => {
+            let mut row = historical_order("BTC", 800_003)["order"].clone();
+            row["tif"] = json!("Gtc");
+            open_orders = json!([row]);
+        }
+        "open_orders_unrecognized" => open_orders = json!([{"coin": "BTC"}]),
+        "open_search_failed" => {
+            state
+                .fail_frontend_open_orders_count
+                .store(usize::MAX, Ordering::Relaxed);
+        }
+        "order_status_unrecognized" => order_status = Some(json!({"status": "pending"})),
+        "history_contains_order" => {
+            venue.history.push(nonce_history_row(
+                800_004,
+                Some(&target_cloid),
+                "A",
+                submitted_ms + 10,
+            ));
+        }
+        "fills_contain_order" => {
+            venue.fills[0]["cloid"] = json!(target_cloid);
+        }
+        "fill_without_order" => {
+            venue
+                .fills
+                .push(nonce_fill_row(800_005, None, "A", submitted_ms + 5));
+        }
+        "fill_order_without_cloid" => {
+            venue.history[0]["order"]["cloid"] = Value::Null;
+            venue.fills[0]["cloid"] = Value::Null;
+        }
+        "fill_cloid_conflict" => {
+            venue.fills[0]["cloid"] = json!(venue.anchor_cloid);
+        }
+        "history_cloid_conflict" => {
+            let mut row = venue.history[0].clone();
+            row["order"]["cloid"] = json!(venue.anchor_cloid);
+            venue.history.push(row);
+        }
+        "history_cloid_unrecognized" => {
+            venue
+                .history
+                .push(nonce_history_row(800_006, Some("0xzz"), "A", submitted_ms));
+        }
+        "history_capped" => {
+            let recent = nonce_history_row(800_007, None, "B", submitted_ms + 1_000);
+            let mut rows = venue.history.clone();
+            rows.resize(2_000, recent);
+            for row in &mut rows {
+                row["statusTimestamp"] = json!(submitted_ms + 2_000);
+                row["order"]["timestamp"] = json!(submitted_ms - 1);
+            }
+            rows[1] = venue.history[1].clone();
+            rows[1]["statusTimestamp"] = json!(submitted_ms + 2_000);
+            venue.history = rows;
+        }
+        "fills_capped" => {
+            let mut row = nonce_fill_row(800_008, None, "B", submitted_ms + 1_000);
+            row["coin"] = json!("ETH");
+            venue.fills.resize(2_000, row);
+            venue.fills[1]["time"] = json!(submitted_ms - 1);
+        }
+        "history_future_timestamp" => {
+            venue.history[0]["statusTimestamp"] = json!(venue.now_ms + 2 * HOUR_MS);
+        }
+        "fill_future_timestamp" => {
+            venue.fills[0]["time"] = json!(venue.now_ms + 2 * HOUR_MS);
+        }
+        "anchor_missing_from_history" => {
+            venue.history.remove(1);
+        }
+        "anchor_cloid_mismatch" => {
+            venue.history[1]["order"]["cloid"] = json!(venue.close_cloid);
+            venue.fills[1]["cloid"] = json!(venue.close_cloid);
+        }
+        "anchor_missing_from_fills" => {
+            venue.fills.remove(1);
+        }
+        "anchor_after_submit" => {
+            venue.history[1]["order"]["timestamp"] = json!(submitted_ms + 1);
+            venue.history[1]["statusTimestamp"] = json!(submitted_ms + 2);
+            venue.fills[1]["time"] = json!(submitted_ms + 2);
+        }
+        "no_anchor_order" => anchor = None,
+        "history_request_failed" => {
+            state
+                .fail_historical_orders_count
+                .store(1, Ordering::Relaxed);
+        }
+        "fills_request_failed" => state.fail_user_fills_count.store(1, Ordering::Relaxed),
+        "other_client" => client_id = ClientId::from("OTHER"),
+        _ => {}
+    }
+
+    install_nonce_recovery_venue(&state, &venue).await;
+    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse);
+    *state.frontend_open_orders_response.lock().await = Some(open_orders);
+    *state.order_status_response.lock().await = order_status;
+
+    let order = nonce_recovery_order(kind, submitted_ms);
+    let coid = order.client_order_id();
+    let orders: Vec<_> = std::iter::once(order.clone()).chain(anchor).collect();
+    let (mut client, mut rx, cache, mut engine) =
+        nonce_recovery_client(state.clone(), &orders, true, client_id).await;
+
+    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+
+    assert_nonce_unresolved(&cache.borrow(), &events, coid);
+    assert_eq!(state.exchange_request_count.lock().await.clone(), 0);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
+    let submitted_ms = realtime_ms() - 50 * HOUR_MS;
+    let venue = nonce_recovery_venue(submitted_ms);
+    let state = TestServerState::default();
+    install_nonce_recovery_venue(&state, &venue).await;
+    let order = nonce_recovery_order("market", submitted_ms);
+    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+    state.info_requests.lock().await.clear();
+
+    for _ in 0..3 {
+        client.query_order(routed_query_order_cmd(&order)).unwrap();
+    }
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let events = apply_nonce_query_events(&mut engine, &mut rx);
+
+    assert_nonce_rejected(&cache.borrow(), &events, coid);
+    let requests = state.info_requests.lock().await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["type"] == "historicalOrders")
+            .count(),
+        1
+    );
+    drop(requests);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_unacked_ioc_acceptance_during_verification_is_not_rejected() {
+    let submitted_ms = realtime_ms() - 50 * HOUR_MS;
+    let venue = nonce_recovery_venue(submitted_ms);
+    let state = TestServerState::default();
+    install_nonce_recovery_venue(&state, &venue).await;
+    let order = nonce_recovery_order("limit", submitted_ms);
+    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    client.query_order(routed_query_order_cmd(&order)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
+        .await
+        .unwrap();
+
+    // A late acceptance binds the venue order while the venue history is being read, as the
+    // stream dispatch records it before emitting the acceptance
+    let venue_order_id = VenueOrderId::from("900777");
+    client
+        .ws_dispatch_state()
+        .record_venue_order_id(coid, venue_order_id);
+    let accepted = OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        coid,
+        venue_order_id,
+        AccountId::from("HYPERLIQUID-001"),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+    );
+    engine.process(&OrderEventAny::Accepted(accepted));
+
+    state.info_release.notify_one();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let events = apply_nonce_query_events(&mut engine, &mut rx);
+
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, OrderEventAny::Rejected(_))),
+        "events: {events:?}"
+    );
+    let order = cache.borrow().order(&coid).unwrap().clone();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("900777")));
     client.disconnect().await.unwrap();
 }
 
