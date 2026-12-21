@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
@@ -39,6 +39,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
+    datetime::NANOSECONDS_IN_MILLISECOND,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -51,7 +52,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{OrderDeniedReason, OrderEventAny},
+    events::{OrderDeniedReason, OrderEventAny, OrderRejected},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
@@ -103,6 +104,7 @@ use crate::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
             dispatch_order_fill, promote_replacement_from_query, venue_oid,
         },
+        messages::WsBasicOrderData,
     },
 };
 
@@ -132,6 +134,7 @@ pub struct HyperliquidExecutionClient {
     ws_dispatch_state: Arc<WsDispatchState>,
     staged_brackets: Arc<Mutex<StagedBracketState>>,
     outcome_settlement_tracker: Arc<Mutex<OutcomeSettlementTracker>>,
+    submit_recovery_gate: Arc<Mutex<SubmitRecoveryGate>>,
 }
 
 impl HyperliquidExecutionClient {
@@ -502,6 +505,7 @@ impl HyperliquidExecutionClient {
             ws_dispatch_state: Arc::new(WsDispatchState::new()),
             staged_brackets: Arc::new(Mutex::new(StagedBracketState::default())),
             outcome_settlement_tracker: Arc::new(Mutex::new(OutcomeSettlementTracker::new())),
+            submit_recovery_gate: Arc::new(Mutex::new(SubmitRecoveryGate::default())),
         })
     }
 
@@ -664,6 +668,99 @@ impl HyperliquidExecutionClient {
         self.http_client
             .get_account_address()
             .context("failed to get account address from HTTP client")
+    }
+
+    // Selects an unacknowledged reduce-only IOC whose submit nonce has expired by the local clock
+    fn unacked_submit_recovery(
+        &self,
+        cmd: &QueryOrder,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> Option<UnackedSubmitRecovery> {
+        if venue_order_id.is_some() {
+            return None;
+        }
+
+        let client_order_id = cmd.client_order_id;
+        let account_id = self.core.account_id;
+        let cache = self.core.cache();
+        let order = cache.order(&client_order_id)?;
+
+        if order.account_id() != Some(account_id)
+            || order.instrument_id() != cmd.instrument_id
+            || order.strategy_id() != cmd.strategy_id
+            || cache.client_id(&client_order_id) != Some(&self.core.client_id)
+        {
+            return None;
+        }
+
+        let (submitted_ms, latest_submitted_ms) = unacked_reduce_only_ioc_submit_ms(&order)?;
+        let now_ms = self.clock.get_time_ns().as_u64() / NANOSECONDS_IN_MILLISECOND;
+        if now_ms < nonce_expiry_ms(latest_submitted_ms) {
+            return None;
+        }
+
+        let coin = native_perp_coin(cache.instrument(&cmd.instrument_id)?)?;
+        let cloid = derived_cloid(&self.http_client, client_order_id)?;
+
+        if self
+            .ws_dispatch_state
+            .cached_venue_order_id(&client_order_id)
+            .is_some()
+            || self.ws_dispatch_state.has_pending_modify(&client_order_id)
+        {
+            return None;
+        }
+
+        let mut anchors: Vec<(UnixNanos, u64, Cloid)> = cache
+            .orders(
+                None,
+                Some(&cmd.instrument_id),
+                None,
+                Some(&account_id),
+                None,
+            )
+            .into_iter()
+            .filter(|anchor| {
+                anchor.client_order_id() != client_order_id
+                    && cache.client_id(&anchor.client_order_id()) == Some(&self.core.client_id)
+                    && anchor.filled_qty().is_positive()
+            })
+            .filter_map(|anchor| {
+                let first_fill = anchor.events().into_iter().find_map(|event| match event {
+                    OrderEventAny::Filled(fill) => Some(fill.ts_event),
+                    _ => None,
+                })?;
+                let oid = anchor.venue_order_id()?.as_str().parse::<u64>().ok()?;
+                let cloid = derived_cloid(&self.http_client, anchor.client_order_id())?;
+
+                (first_fill.as_u64() / NANOSECONDS_IN_MILLISECOND < submitted_ms)
+                    .then_some((first_fill, oid, cloid))
+            })
+            .collect();
+
+        if anchors.is_empty() {
+            log::info!(
+                "Cannot resolve unacknowledged {client_order_id}: no earlier filled order on the instrument to verify the account"
+            );
+            return None;
+        }
+
+        // The most recent anchors are the likeliest to remain in the bounded venue history
+        anchors.sort_unstable_by_key(|(ts, ..)| std::cmp::Reverse(*ts));
+        anchors.truncate(SUBMIT_RECOVERY_MAX_ANCHORS);
+
+        Some(UnackedSubmitRecovery {
+            order: order.clone(),
+            coin,
+            cloid,
+            submitted_ms,
+            latest_submitted_ms,
+            context: self.ws_dispatch_state.lookup_context(&client_order_id),
+            anchors: anchors
+                .into_iter()
+                .map(|(_, oid, cloid)| (oid, cloid))
+                .collect(),
+        })
     }
 
     fn spawn_task<F>(&self, description: &'static str, fut: F) -> bool
@@ -1222,6 +1319,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     detail: e.to_string(),
                 }
                 .to_string();
+
                 for order in &orders {
                     self.emitter.emit_order_denied(order, &reason);
                 }
@@ -2097,12 +2195,16 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .and_then(|order| {
                 query_order_recovery_context(&order, venue_order_id, &dispatch_state)
             });
+        let submit_recovery = self.unacked_submit_recovery(&cmd, venue_order_id);
+        let submit_recovery_gate = self.submit_recovery_gate.clone();
 
         self.spawn_task("query_order", async move {
             // Search open orders by cloid first so modify/cancel-replace
             // resolves to the live replacement rather than a stale cached oid.
             // Request errors here are logged, not propagated, so a transient
             // frontendOpenOrders failure does not abort the whole query.
+            let mut open_search_clear = false;
+
             match http_client
                 .request_order_status_report_by_client_order_id(&account_address, &client_order_id)
                 .await
@@ -2118,7 +2220,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     emitter.send_order_status_report(report);
                     return Ok(());
                 }
-                Ok(None) => {}
+                Ok(None) => open_search_clear = true,
                 Err(e) => {
                     log::warn!(
                         "Failed to query order status for {client_order_id}: {e}; falling back to oid lookup"
@@ -2182,6 +2284,20 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 }
                 Ok(None) => {
                     log::debug!("No order status report found for {client_order_id}");
+
+                    // Both the open-order search and an explicit `unknownOid` must agree
+                    if let Some(recovery) = submit_recovery.filter(|_| open_search_clear) {
+                        resolve_unacked_submit(
+                            &http_client,
+                            &account_address,
+                            &recovery,
+                            &dispatch_state,
+                            &emitter,
+                            clock,
+                            &submit_recovery_gate,
+                        )
+                        .await;
+                    }
                 }
                 Err(e) => {
                     log::warn!("Failed to query order status for {client_order_id}: {e}");
@@ -3818,6 +3934,388 @@ fn is_binding_changed(
     }
 }
 
+// Hyperliquid refuses an action whose nonce is more than two days older than the block time
+const NONCE_PAST_WINDOW_MS: u64 = 2 * 24 * 60 * 60 * 1_000;
+
+// Covers a signed nonce ahead of the local submit time (same-millisecond bursts, clock steps)
+const NONCE_EXPIRY_MARGIN_MS: u64 = 60 * 60 * 1_000;
+
+// Largest local-to-venue clock offset accepted when bounding venue timestamps
+const VENUE_CLOCK_TOLERANCE_MS: u64 = 60 * 60 * 1_000;
+
+const SUBMIT_RECOVERY_MAX_ANCHORS: usize = 8;
+
+const NONCE_EXPIRY_REJECTION_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_NONCE_EXPIRY";
+
+/// An unacknowledged reduce-only IOC submit selected for venue absence verification.
+#[derive(Clone, Debug)]
+struct UnackedSubmitRecovery {
+    order: OrderAny,
+    coin: Ustr,
+    cloid: Cloid,
+    submitted_ms: u64,
+    latest_submitted_ms: u64,
+    context: Option<OrderContext>,
+    // Earlier filled orders on the instrument, as (oid, cloid), tying the queried address to the
+    // account that traded them
+    anchors: Vec<(u64, Cloid)>,
+}
+
+impl UnackedSubmitRecovery {
+    // An order accepted from this submit has venue timestamps no earlier than this
+    fn history_start_ms(&self) -> u64 {
+        self.submitted_ms.saturating_sub(VENUE_CLOCK_TOLERANCE_MS)
+    }
+}
+
+/// Serializes venue absence checks across the client and records resolved orders.
+#[derive(Debug, Default)]
+struct SubmitRecoveryGate {
+    running: bool,
+    resolved: AHashSet<ClientOrderId>,
+}
+
+struct SubmitRecoveryPermit<'a> {
+    gate: &'a Mutex<SubmitRecoveryGate>,
+}
+
+impl Drop for SubmitRecoveryPermit<'_> {
+    fn drop(&mut self) {
+        self.gate.lock().running = false;
+    }
+}
+
+fn acquire_submit_recovery<'a>(
+    gate: &'a Mutex<SubmitRecoveryGate>,
+    client_order_id: &ClientOrderId,
+) -> Option<SubmitRecoveryPermit<'a>> {
+    let mut state = gate.lock();
+    if state.running || state.resolved.contains(client_order_id) {
+        return None;
+    }
+    state.running = true;
+    Some(SubmitRecoveryPermit { gate })
+}
+
+fn nonce_expiry_ms(submitted_ms: u64) -> u64 {
+    submitted_ms + NONCE_PAST_WINDOW_MS + NONCE_EXPIRY_MARGIN_MS
+}
+
+// Returns the earliest and latest submit times in milliseconds of an order that was submitted
+// once as a standalone reduce-only IOC and has had no venue acknowledgement, fill, or amendment
+fn unacked_reduce_only_ioc_submit_ms(order: &OrderAny) -> Option<(u64, u64)> {
+    if order.status() != OrderStatus::Submitted
+        || !matches!(order.order_type(), OrderType::Market | OrderType::Limit)
+        || order.time_in_force() != TimeInForce::Ioc
+        || !order.is_reduce_only()
+        || order.is_quote_quantity()
+        || order.is_contingency()
+        || order.linked_order_ids().is_some()
+        || order.parent_order_id().is_some()
+        || order.order_list_id().is_some()
+        || order.emulation_trigger().is_some()
+        || order.venue_order_id().is_some()
+        || !order.venue_order_ids().is_empty()
+        || !order.filled_qty().is_zero()
+        || !order.trade_ids().is_empty()
+    {
+        return None;
+    }
+
+    let mut submitted = None;
+
+    for event in order.events() {
+        match event {
+            OrderEventAny::Initialized(_)
+            | OrderEventAny::PendingCancel(_)
+            | OrderEventAny::CancelRejected(_) => {}
+            OrderEventAny::Submitted(event) if submitted.is_none() => {
+                submitted = Some((event.ts_event, event.ts_init));
+            }
+            _ => return None,
+        }
+    }
+
+    let (ts_event, ts_init) = submitted?;
+    let earliest = ts_event.min(ts_init).as_u64() / NANOSECONDS_IN_MILLISECOND;
+    let latest = ts_event.max(ts_init).as_u64() / NANOSECONDS_IN_MILLISECOND;
+    (earliest > 0).then_some((earliest, latest))
+}
+
+// Returns the venue coin of a perpetual on the default dex
+fn native_perp_coin(instrument: &InstrumentAny) -> Option<Ustr> {
+    if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
+        return None;
+    }
+
+    let symbol = instrument.id().symbol.inner();
+    let coin = instrument.raw_symbol().inner();
+    let is_native = symbol.ends_with("-PERP")
+        && !symbol.contains(':')
+        && !coin.is_empty()
+        && !coin.contains(':')
+        && !coin.starts_with(['@', '#', '+']);
+
+    is_native.then_some(coin)
+}
+
+// The CLOID sent for an order, unless a cached mapping diverges from the derived one
+fn derived_cloid(
+    http_client: &HyperliquidHttpClient,
+    client_order_id: ClientOrderId,
+) -> Option<Cloid> {
+    let cloid = Cloid::from_client_order_id(client_order_id);
+    http_client
+        .cached_client_order_id_cloid(&client_order_id)
+        .is_none_or(|cached| cached == cloid)
+        .then_some(cloid)
+}
+
+fn parse_venue_cloid(cloid: Option<&String>) -> Result<Option<Cloid>, &'static str> {
+    cloid
+        .map(Cloid::from_hex)
+        .transpose()
+        .map_err(|_| "unrecognized venue CLOID")
+}
+
+async fn resolve_unacked_submit(
+    http_client: &HyperliquidHttpClient,
+    account_address: &str,
+    recovery: &UnackedSubmitRecovery,
+    dispatch_state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    clock: &'static AtomicTime,
+    gate: &Mutex<SubmitRecoveryGate>,
+) {
+    let client_order_id = recovery.order.client_order_id();
+    let Some(_permit) = acquire_submit_recovery(gate, &client_order_id) else {
+        return;
+    };
+
+    let now_ms = clock.get_time_ns().as_u64() / NANOSECONDS_IN_MILLISECOND;
+    if let Err(reason) = verify_unacked_submit(http_client, account_address, recovery, now_ms).await
+    {
+        log::info!("Keeping unacknowledged {client_order_id} unresolved: {reason}");
+        return;
+    }
+
+    // Admission does not own the order across HTTP awaits; only an unchanged binding resolves
+    if dispatch_state
+        .cached_venue_order_id(&client_order_id)
+        .is_some()
+        || dispatch_state.has_pending_modify(&client_order_id)
+        || dispatch_state.lookup_context(&client_order_id) != recovery.context
+    {
+        log::warn!(
+            "Keeping unacknowledged {client_order_id} unresolved: order binding changed during verification"
+        );
+        return;
+    }
+
+    let order = &recovery.order;
+    let Some(account_id) = order.account_id() else {
+        return;
+    };
+    let ts_now = clock.get_time_ns();
+    // A reconciliation rejection, as the live manager raises for an order missing at the venue
+    let rejected = OrderRejected::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        client_order_id,
+        account_id,
+        Ustr::from(NONCE_EXPIRY_REJECTION_REASON),
+        UUID4::new(),
+        ts_now,
+        ts_now,
+        true,
+        false,
+    );
+
+    log::warn!(
+        "Rejecting unacknowledged {client_order_id}: absent at venue after its submit nonce expired"
+    );
+
+    // An undelivered rejection leaves the order to a later query
+    match emitter.try_send_order_event(OrderEventAny::Rejected(rejected)) {
+        Ok(()) => {
+            gate.lock().resolved.insert(client_order_id);
+        }
+        Err(e) => log::warn!("Failed to send rejection for {client_order_id}: {e}"),
+    }
+}
+
+// Proves that the submit was never accepted and can no longer be: its nonce has expired by venue
+// time, the order is absent from open orders, order history, and fills of the address shown to
+// hold this account's earlier orders, and the instrument holds no position or open order.
+// Request errors are reduced to a reason so venue responses are never logged.
+async fn verify_unacked_submit(
+    http_client: &HyperliquidHttpClient,
+    account_address: &str,
+    recovery: &UnackedSubmitRecovery,
+    now_ms: u64,
+) -> Result<(), &'static str> {
+    if http_client.get_account_address().ok().as_deref() != Some(account_address) {
+        return Err("queried address does not match the execution account");
+    }
+
+    let expiry_ms = nonce_expiry_ms(recovery.latest_submitted_ms);
+    if now_ms < expiry_ms {
+        return Err("submit nonce not yet expired by local time");
+    }
+
+    let state: ClearinghouseState = serde_json::from_value(
+        http_client
+            .info_clearinghouse_state(account_address)
+            .await
+            .map_err(|_| "clearinghouse state request failed")?,
+    )
+    .map_err(|_| "unrecognized clearinghouse state")?;
+    let venue_ms = state.time.ok_or("clearinghouse state has no venue time")?;
+
+    if venue_ms < expiry_ms {
+        return Err("submit nonce not yet expired by venue time");
+    }
+
+    if venue_ms.abs_diff(now_ms) > VENUE_CLOCK_TOLERANCE_MS {
+        return Err("local clock deviates from venue time");
+    }
+
+    if state
+        .asset_positions
+        .iter()
+        .any(|position| position.position.coin == recovery.coin && !position.position.szi.is_zero())
+    {
+        return Err("instrument position is open");
+    }
+
+    let open_orders: Vec<WsBasicOrderData> = serde_json::from_value(
+        http_client
+            .info_frontend_open_orders(account_address)
+            .await
+            .map_err(|_| "open orders request failed")?,
+    )
+    .map_err(|_| "unrecognized open orders")?;
+
+    for order in &open_orders {
+        if order.coin == recovery.coin
+            || parse_venue_cloid(order.cloid.as_ref())? == Some(recovery.cloid)
+        {
+            return Err("instrument has an open order");
+        }
+    }
+
+    // Fills before history, so the history covers the order of every fill read
+    let fills = http_client
+        .info_user_fills(account_address)
+        .await
+        .map_err(|_| "fill history request failed")?;
+    let history = http_client
+        .info_historical_orders(account_address)
+        .await
+        .map_err(|_| "order history request failed")?;
+
+    verify_unacked_submit_history(recovery, &history, &fills, now_ms)
+}
+
+fn verify_unacked_submit_history(
+    recovery: &UnackedSubmitRecovery,
+    history: &[HyperliquidOrderStatusEntry],
+    fills: &HyperliquidFills,
+    now_ms: u64,
+) -> Result<(), &'static str> {
+    let start_ms = recovery.history_start_ms();
+    let latest_ms = now_ms + VENUE_CLOCK_TOLERANCE_MS;
+
+    if history.iter().any(|entry| {
+        entry.order.timestamp == 0
+            || entry.status_timestamp < entry.order.timestamp
+            || entry.status_timestamp > latest_ms
+    }) || fills
+        .iter()
+        .any(|fill| fill.time == 0 || fill.time > latest_ms)
+    {
+        return Err("venue history has an invalid timestamp");
+    }
+
+    // Both endpoints return only the most recent rows; a full response proves coverage only when
+    // it reaches back before the earliest venue time of the submit
+    if history.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT
+        && !history
+            .iter()
+            .any(|entry| entry.status_timestamp < start_ms && entry.order.timestamp < start_ms)
+    {
+        return Err("order history does not reach back to the submit");
+    }
+
+    if fills.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT
+        && !fills.iter().any(|fill| fill.time < start_ms)
+    {
+        return Err("fill history does not reach back to the submit");
+    }
+
+    // Orders on the instrument by oid, which must identify one CLOID
+    let mut orders: AHashMap<u64, Option<Cloid>> = AHashMap::new();
+
+    for entry in history {
+        let cloid = parse_venue_cloid(entry.order.cloid.as_ref())?;
+        if cloid == Some(recovery.cloid) {
+            return Err("order history contains the order");
+        }
+
+        if entry.order.coin != recovery.coin {
+            continue;
+        }
+
+        if *orders.entry(entry.order.oid).or_insert(cloid) != cloid {
+            return Err("order history has conflicting CLOIDs for an order");
+        }
+    }
+
+    let anchor_oids: AHashSet<u64> = recovery
+        .anchors
+        .iter()
+        .filter(|(oid, cloid)| {
+            orders.get(oid) == Some(&Some(*cloid))
+                && history.iter().any(|entry| {
+                    entry.order.oid == *oid && entry.order.timestamp < recovery.submitted_ms
+                })
+        })
+        .map(|(oid, _)| *oid)
+        .collect();
+    let mut anchor_filled = false;
+
+    for fill in fills {
+        let cloid = parse_venue_cloid(fill.cloid.as_ref())?;
+        if cloid == Some(recovery.cloid) {
+            return Err("fill history contains the order");
+        }
+
+        if fill.coin != recovery.coin {
+            continue;
+        }
+
+        anchor_filled |= anchor_oids.contains(&fill.oid) && fill.time < recovery.submitted_ms;
+
+        if fill.time < start_ms {
+            continue;
+        }
+
+        // Every later fill on the instrument must belong to an order whose distinct CLOID the
+        // history records; without one the fill cannot be told apart from this submit
+        match orders.get(&fill.oid) {
+            Some(Some(order_cloid)) if cloid.is_none_or(|cloid| cloid == *order_cloid) => {}
+            _ => return Err("a fill on the instrument is not attributable to another order"),
+        }
+    }
+
+    if !anchor_filled {
+        return Err("no earlier order of this account found in the venue history");
+    }
+
+    Ok(())
+}
+
 async fn collect_query_order_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
@@ -4328,6 +4826,7 @@ fn resolve_priority_grouping(
     let Some(p @ 0..=100_000_000) = rate else {
         anyhow::bail!("priority_fee_rate must be an integer between 0 and 100000000");
     };
+
     if p == 0 {
         return Ok(None);
     }
@@ -4336,6 +4835,7 @@ fn resolve_priority_grouping(
         "priority_fee_rate cannot be combined with TP/SL grouping"
     );
     let mut batch_tif = None;
+
     for order in orders {
         let tif = match order.order_type() {
             OrderType::Market => HyperliquidExchangeTif::Ioc,
@@ -5982,7 +6482,7 @@ mod tests {
         ))
     }
 
-    #[test]
+    #[rstest]
     fn priority_fee_accepts_only_supported_batches_and_rates() {
         let ioc = |id| {
             let OrderAny::Limit(mut order) = limit_order(id, true, None, None, None) else {
@@ -5991,7 +6491,7 @@ mod tests {
             order.time_in_force = TimeInForce::Ioc;
             OrderAny::Limit(order)
         };
-        let alo = |reduce_only| {
+        let post_only = |reduce_only| {
             let OrderAny::Limit(mut order) = limit_order("ALO", reduce_only, None, None, None)
             else {
                 unreachable!()
@@ -6007,30 +6507,32 @@ mod tests {
         for (value, fee) in [
             (json!(1), 1),
             (json!("40000"), 40000),
-            (json!(100000000), 100000000),
+            (json!(100_000_000), 100_000_000),
         ] {
-            for orders in [vec![ioc("A"), ioc("B")], vec![alo(false)]] {
+            for orders in [vec![ioc("A"), ioc("B")], vec![post_only(false)]] {
                 assert_eq!(
                     resolve(value.clone(), &orders).unwrap(),
                     Some(HyperliquidExchangeGrouping::Priority { p: fee })
                 );
             }
         }
+
         for value in [
             json!(null),
             json!(false),
             json!(0.5),
             json!(-1),
-            json!(100000001),
+            json!(100_000_001),
             json!("1e2"),
             json!("+1"),
         ] {
             assert!(resolve(value, &[ioc("A")]).is_err());
         }
+
         for orders in [
             vec![limit_order("GTC", false, None, None, None)],
-            vec![alo(true)],
-            vec![ioc("A"), alo(false)],
+            vec![post_only(true)],
+            vec![ioc("A"), post_only(false)],
             vec![stop_order("STOP", true, None, None, None)],
             vec![
                 limit_order(
