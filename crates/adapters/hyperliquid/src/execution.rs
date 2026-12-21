@@ -740,7 +740,7 @@ impl HyperliquidExecutionClient {
 
         if anchors.is_empty() {
             log::info!(
-                "Cannot resolve unacknowledged {client_order_id}: no earlier filled order on the instrument to verify the account"
+                "Cannot resolve unacknowledged order: no earlier filled order on the instrument to verify the account"
             );
             return None;
         }
@@ -4095,7 +4095,7 @@ async fn resolve_unacked_submit(
     let now_ms = clock.get_time_ns().as_u64() / NANOSECONDS_IN_MILLISECOND;
     if let Err(reason) = verify_unacked_submit(http_client, account_address, recovery, now_ms).await
     {
-        log::info!("Keeping unacknowledged {client_order_id} unresolved: {reason}");
+        log::info!("Keeping unacknowledged order unresolved: {reason}");
         return;
     }
 
@@ -4107,7 +4107,7 @@ async fn resolve_unacked_submit(
         || dispatch_state.lookup_context(&client_order_id) != recovery.context
     {
         log::warn!(
-            "Keeping unacknowledged {client_order_id} unresolved: order binding changed during verification"
+            "Keeping unacknowledged order unresolved: order binding changed during verification"
         );
         return;
     }
@@ -4132,16 +4132,14 @@ async fn resolve_unacked_submit(
         false,
     );
 
-    log::warn!(
-        "Rejecting unacknowledged {client_order_id}: absent at venue after its submit nonce expired"
-    );
+    log::warn!("Rejecting unacknowledged order: absent at venue after its submit nonce expired");
 
     // An undelivered rejection leaves the order to a later query
     match emitter.try_send_order_event(OrderEventAny::Rejected(rejected)) {
         Ok(()) => {
             gate.lock().resolved.insert(client_order_id);
         }
-        Err(e) => log::warn!("Failed to send rejection for {client_order_id}: {e}"),
+        Err(_) => log::warn!("Failed to send rejection for unacknowledged order"),
     }
 }
 
