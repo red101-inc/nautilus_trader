@@ -615,6 +615,11 @@ mod tests {
             without_expiry_id, with_expiry_id,
             "expiresAfter must be part of the L1 action hash",
         );
+        // `action_hash` of the official Python SDK for the same action, nonce, and expiry
+        assert_eq!(
+            hex::encode(with_expiry_id.as_slice()),
+            "040f21e8cf8860ddff4c5debf66b250c05b8b2c4234a4003b73c321292e78c04",
+        );
     }
 
     #[rstest]
