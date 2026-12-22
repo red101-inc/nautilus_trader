@@ -120,6 +120,7 @@ struct TestServerState {
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     last_exchange_action: Arc<tokio::sync::Mutex<Option<Value>>>,
+    last_exchange_expires_after: Arc<tokio::sync::Mutex<Option<u64>>>,
     scheduled_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     reject_next_order: Arc<std::sync::atomic::AtomicBool>,
     /// Returns a `status="ok"` envelope whose inner `statuses[0]` carries a
@@ -198,6 +199,7 @@ impl Default for TestServerState {
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             last_exchange_action: Arc::new(tokio::sync::Mutex::new(None)),
+            last_exchange_expires_after: Arc::new(tokio::sync::Mutex::new(None)),
             scheduled_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             reject_next_order: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inner_order_error_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -820,6 +822,8 @@ async fn handle_ws_post(socket: &mut WebSocket, state: &TestServerState, payload
     }
 
     *state.last_exchange_action.lock().await = Some(action.clone());
+    *state.last_exchange_expires_after.lock().await =
+        payload["request"]["payload"]["expiresAfter"].as_u64();
 
     if state.fail_next_exchange.swap(false, Ordering::Relaxed) {
         return send_ws_post_error_response(socket, id, "503 Service Unavailable").await;
@@ -9261,6 +9265,9 @@ const NONCE_ANCHOR_OID: u64 = 800_001;
 const NONCE_CLOSE_OID: u64 = 800_002;
 const HOUR_MS: u64 = 3_600_000;
 const NONCE_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_NONCE_EXPIRY";
+const SUBMIT_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_SUBMIT_EXPIRY";
+const SUBMIT_EXPIRY_MS: u64 = 10_000;
+const SUBMIT_EXPIRY_MARGIN_MS: u64 = 30_000;
 
 fn realtime_ms() -> u64 {
     get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000
@@ -9577,7 +9584,12 @@ async fn run_nonce_query(
     apply_nonce_query_events(engine, rx)
 }
 
-fn assert_nonce_rejected(cache: &Cache, events: &[OrderEventAny], coid: ClientOrderId) {
+fn assert_nonce_rejected(
+    cache: &Cache,
+    events: &[OrderEventAny],
+    coid: ClientOrderId,
+    reason: &str,
+) {
     let rejections: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -9587,7 +9599,7 @@ fn assert_nonce_rejected(cache: &Cache, events: &[OrderEventAny], coid: ClientOr
         .collect();
     assert_eq!(rejections.len(), 1, "events: {events:?}");
     assert_eq!(rejections[0].client_order_id, coid);
-    assert_eq!(rejections[0].reason.as_str(), NONCE_EXPIRY_REASON);
+    assert_eq!(rejections[0].reason.as_str(), reason);
     assert!(rejections[0].reconciliation);
     assert!(!rejections[0].due_post_only);
 
@@ -9648,7 +9660,7 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
 
     let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_nonce_rejected(&cache.borrow(), &events, coid);
+    assert_nonce_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
     let requests = state.info_requests.lock().await.clone();
     let kinds: Vec<_> = requests
         .iter()
@@ -9660,7 +9672,6 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
             "frontendOpenOrders",
             "orderStatus",
             "clearinghouseState",
-            "frontendOpenOrders",
             "userFills",
             "historicalOrders",
         ]
@@ -9690,8 +9701,6 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
 #[case::venue_time_missing("venue_time_missing")]
 #[case::venue_time_before_expiry("venue_time_before_expiry")]
 #[case::local_clock_skew("local_clock_skew")]
-#[case::position_open("position_open")]
-#[case::open_order_on_instrument("open_order_on_instrument")]
 #[case::open_orders_unrecognized("open_orders_unrecognized")]
 #[case::open_search_failed("open_search_failed")]
 #[case::order_status_unrecognized("order_status_unrecognized")]
@@ -9747,14 +9756,6 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         }
         "local_clock_skew" => {
             clearinghouse = nonce_clearinghouse(Some(venue.now_ms + 2 * HOUR_MS), None);
-        }
-        "position_open" => {
-            clearinghouse = nonce_clearinghouse(Some(venue.now_ms), Some("-0.001"));
-        }
-        "open_order_on_instrument" => {
-            let mut row = historical_order("BTC", 800_003)["order"].clone();
-            row["tif"] = json!("Gtc");
-            open_orders = json!([row]);
         }
         "open_orders_unrecognized" => open_orders = json!([{"coin": "BTC"}]),
         "open_search_failed" => {
@@ -9864,6 +9865,198 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
     client.disconnect().await.unwrap();
 }
 
+// Venue state while an exit is stuck: the position it should close is still open, with only its
+// opening order in the histories and its protective stop resting
+async fn install_stuck_exit_venue(
+    state: &TestServerState,
+    submitted_ms: u64,
+    venue_ms: u64,
+) -> NonceRecoveryVenue {
+    let mut venue = nonce_recovery_venue(submitted_ms);
+    venue.history.remove(0);
+    venue.fills.remove(0);
+    install_nonce_recovery_venue(state, &venue).await;
+
+    let stop_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-STOP")).to_hex();
+    let mut stop = historical_order("BTC", 800_003)["order"].clone();
+    stop["tif"] = json!("Gtc");
+    stop["cloid"] = json!(stop_cloid);
+    *state.frontend_open_orders_response.lock().await = Some(json!([stop]));
+    *state.perp_clearinghouse_response.lock().await =
+        Some(nonce_clearinghouse(Some(venue_ms), Some("0.001")));
+    venue
+}
+
+#[rstest]
+#[case::nonce_window_passed(50 * HOUR_MS, false, NONCE_EXPIRY_REASON)]
+#[case::signed_expiry_passed(
+    SUBMIT_EXPIRY_MS + SUBMIT_EXPIRY_MARGIN_MS + 1_000,
+    true,
+    SUBMIT_EXPIRY_REASON
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_rejects_unacked_exit_with_position_and_stop_open(
+    #[case] age_ms: u64,
+    #[case] signed_expiry: bool,
+    #[case] reason: &str,
+) {
+    let submitted_ms = realtime_ms() - age_ms;
+    let state = TestServerState::default();
+    install_stuck_exit_venue(&state, submitted_ms, realtime_ms()).await;
+    let order = nonce_recovery_order("spawned", submitted_ms);
+    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+
+    if signed_expiry {
+        client
+            .ws_dispatch_state()
+            .record_submit_expiry(coid, submitted_ms + SUBMIT_EXPIRY_MS);
+    }
+
+    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+
+    assert_nonce_rejected(&cache.borrow(), &events, coid, reason);
+    assert_eq!(state.exchange_request_count.lock().await.clone(), 0);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::sent_without_expiry("sent_without_expiry")]
+#[case::local_time_within_margin("local_time_within_margin")]
+#[case::venue_state_within_margin("venue_state_within_margin")]
+#[case::history_contains_order("history_contains_order")]
+#[case::fill_without_order("fill_without_order")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_keeps_unacked_exit_until_signed_expiry_is_proven(#[case] scenario: &str) {
+    let deadline_ms = SUBMIT_EXPIRY_MS + SUBMIT_EXPIRY_MARGIN_MS;
+    let age_ms = if scenario == "local_time_within_margin" {
+        deadline_ms - 5_000
+    } else {
+        deadline_ms + 1_000
+    };
+    let submitted_ms = realtime_ms() - age_ms;
+    let venue_ms = if scenario == "venue_state_within_margin" {
+        submitted_ms + deadline_ms - 1
+    } else {
+        submitted_ms + deadline_ms
+    };
+    let state = TestServerState::default();
+    let mut venue = install_stuck_exit_venue(&state, submitted_ms, venue_ms).await;
+    let order = nonce_recovery_order("market", submitted_ms);
+    let coid = order.client_order_id();
+
+    match scenario {
+        "history_contains_order" => {
+            // Accepted just before the expiry, after which its answer was lost
+            let cloid = Cloid::from_client_order_id(coid).to_hex();
+            venue.history.push(nonce_history_row(
+                800_004,
+                Some(&cloid),
+                "A",
+                submitted_ms + SUBMIT_EXPIRY_MS - 1,
+            ));
+            *state.historical_orders_response.lock().await = Some(json!(venue.history));
+        }
+        "fill_without_order" => {
+            venue
+                .fills
+                .push(nonce_fill_row(800_005, None, "A", submitted_ms + 5));
+            *state.user_fills_response.lock().await = Some(json!(venue.fills));
+        }
+        _ => {}
+    }
+
+    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+
+    if scenario != "sent_without_expiry" {
+        client
+            .ws_dispatch_state()
+            .record_submit_expiry(coid, submitted_ms + SUBMIT_EXPIRY_MS);
+    }
+
+    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+
+    assert_nonce_unresolved(&cache.borrow(), &events, coid);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::market("market", true)]
+#[case::limit("limit", true)]
+#[case::spawned_child("spawned", true)]
+#[case::gtc("gtc", false)]
+#[case::not_reduce_only("not_reduce_only", false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_submit_order_signs_expiry_into_reduce_only_ioc(
+    #[case] kind: &str,
+    #[case] expires: bool,
+) {
+    let state = TestServerState::default();
+    // The venue's answer is lost, so the order stays unacknowledged
+    state.fail_next_exchange.store(true, Ordering::Relaxed);
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    let submitted = nonce_recovery_order(kind, realtime_ms());
+    let OrderEventAny::Initialized(init) = submitted.events()[0].clone() else {
+        panic!("order must start with its initialization");
+    };
+    let order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+    let coid = order.client_order_id();
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache
+            .add_quote(QuoteTick::new(
+                order.instrument_id(),
+                Price::from("90000.00"),
+                Price::from("90001.00"),
+                Quantity::from("1.00000"),
+                Quantity::from("1.00000"),
+                UnixNanos::default(),
+                UnixNanos::default(),
+            ))
+            .unwrap();
+    }
+
+    let before_ms = realtime_ms();
+    client.submit_order(make_submit_cmd(&order)).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(state.exchange_request_count.lock().await.clone(), 1);
+    let sent = *state.last_exchange_expires_after.lock().await;
+    assert_eq!(client.ws_dispatch_state().submit_expiry(&coid), sent);
+
+    if expires {
+        let window = before_ms + SUBMIT_EXPIRY_MS..=realtime_ms() + SUBMIT_EXPIRY_MS;
+        assert!(sent.is_some_and(|sent| window.contains(&sent)), "{sent:?}");
+    } else {
+        assert_eq!(sent, None);
+    }
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
@@ -9893,7 +10086,7 @@ async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
     .await;
     let events = apply_nonce_query_events(&mut engine, &mut rx);
 
-    assert_nonce_rejected(&cache.borrow(), &events, coid);
+    assert_nonce_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
     let requests = state.info_requests.lock().await;
     assert_eq!(
         requests

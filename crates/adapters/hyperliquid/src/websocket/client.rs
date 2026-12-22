@@ -724,8 +724,9 @@ impl HyperliquidWebSocketClient {
         &self,
         signer: &HyperliquidHttpClient,
         action: &HyperliquidExchangeAction,
+        expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
-        self.post_action_result(signer, action, self.post_timeout, None)
+        self.post_action_result(signer, action, self.post_timeout, expires_after)
             .await
     }
 
@@ -3918,7 +3919,7 @@ pub(crate) mod tests {
             cancels: Vec::new(),
             fast: None,
         };
-        let result = client.post_action_command(&signer, &action).await;
+        let result = client.post_action_command(&signer, &action, None).await;
         let PostRequestError::BeforeDispatch(error) = result.unwrap_err() else {
             panic!("Expected failure before dispatch");
         };

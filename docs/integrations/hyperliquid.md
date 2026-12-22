@@ -433,6 +433,12 @@ when flat positions are omitted from the reports. See
 - **No match**: An empty open-order response alone does not establish absence. `unknownOid` means
   the status lookup found no order. `QueryOrder` emits no report; `GenerateOrderStatusReport`
   returns no report unless its CLOID search failed.
+- **Unanswered reduce-only IOC**: On native perpetuals the adapter signs `expiresAfter` ten seconds
+  ahead into a standalone reduce-only IOC. If its answer is lost, `QueryOrder` rejects the order once
+  local and venue time are 30 seconds past that expiry and the order is absent from order history and
+  fills, each reaching back before the submit. An open position does not prevent this, so an exit can
+  be sent again. The expiry is kept in memory: after a restart the two-day nonce window, plus an hour,
+  applies instead. Incomplete evidence leaves the order pending.
 - **Errors**: `QueryOrder` logs lookup failures. `GenerateOrderStatusReport` returns status-lookup
   errors, and returns a failed CLOID search as an error when the status lookup finds no order, so
   reconciliation does not treat a failed lookup as an absent order.

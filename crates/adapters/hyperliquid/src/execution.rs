@@ -104,7 +104,6 @@ use crate::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
             dispatch_order_fill, promote_replacement_from_query, venue_oid,
         },
-        messages::WsBasicOrderData,
     },
 };
 
@@ -670,7 +669,8 @@ impl HyperliquidExecutionClient {
             .context("failed to get account address from HTTP client")
     }
 
-    // Selects an unacknowledged reduce-only IOC whose submit nonce has expired by the local clock
+    // Selects an unacknowledged reduce-only IOC which, by the local clock, the venue can no longer
+    // accept
     fn unacked_submit_recovery(
         &self,
         cmd: &QueryOrder,
@@ -694,8 +694,12 @@ impl HyperliquidExecutionClient {
         }
 
         let (submitted_ms, latest_submitted_ms) = unacked_reduce_only_ioc_submit_ms(&order)?;
+        let deadline = match self.ws_dispatch_state.submit_expiry(&client_order_id) {
+            Some(expires_after_ms) => SubmitDeadline::signed(expires_after_ms),
+            None => SubmitDeadline::nonce(latest_submitted_ms),
+        };
         let now_ms = self.clock.get_time_ns().as_u64() / NANOSECONDS_IN_MILLISECOND;
-        if now_ms < nonce_expiry_ms(latest_submitted_ms) {
+        if now_ms < deadline.passed_ms {
             return None;
         }
 
@@ -754,7 +758,7 @@ impl HyperliquidExecutionClient {
             coin,
             cloid,
             submitted_ms,
-            latest_submitted_ms,
+            deadline,
             context: self.ws_dispatch_state.lookup_context(&client_order_id),
             anchors: anchors
                 .into_iter()
@@ -1246,12 +1250,26 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let nested_spawner = task_spawner.clone();
         let builder = self.http_client.builder_attribution();
         let denied_order = order.clone();
+        let expires = is_standalone_reduce_only_ioc(&order)
+            && self
+                .core
+                .cache()
+                .instrument(&order.instrument_id())
+                .is_some_and(|instrument| native_perp_coin(instrument).is_some());
 
         if let Err(e) = task_spawner.spawn(async move {
             http_client.cache_client_order_id_cloid(order.client_order_id(), cloid);
             ws_client.cache_cloid_mapping(cloid_hex, order.client_order_id());
             register_order_context_into(&dispatch_state, &order);
             emitter.emit_order_submitted(&order);
+
+            let expires_after = expires.then(|| {
+                clock.get_time_ns().as_u64() / NANOSECONDS_IN_MILLISECOND + SUBMIT_EXPIRY_MS
+            });
+
+            if let Some(expires_after_ms) = expires_after {
+                dispatch_state.record_submit_expiry(order.client_order_id(), expires_after_ms);
+            }
 
             let action = HyperliquidExchangeAction::Order {
                 orders: vec![hyperliquid_order],
@@ -1267,7 +1285,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             );
 
             match ws_client
-                .post_action_command(&http_client, &action)
+                .post_action_command(&http_client, &action, expires_after)
                 .await
                 .map_err(classify_post_failure)
             {
@@ -1753,7 +1771,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             };
 
             let failure = match ws_client
-                .post_action_command(&http_client, &action)
+                .post_action_command(&http_client, &action, None)
                 .await
                 .map_err(classify_post_failure)
             {
@@ -1898,7 +1916,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 };
 
             let failure = match ws_client
-                .post_action_command(&http_client, &action)
+                .post_action_command(&http_client, &action, None)
                 .await
                 .map_err(classify_post_failure)
             {
@@ -3947,6 +3965,40 @@ const SUBMIT_RECOVERY_MAX_ANCHORS: usize = 8;
 
 const NONCE_EXPIRY_REJECTION_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_NONCE_EXPIRY";
 
+// How long after signing the venue may still accept a reduce-only IOC. Live answers arrive within
+// seconds; an exit accepted later than this would trade on a stale decision.
+const SUBMIT_EXPIRY_MS: u64 = 10_000;
+
+// Covers account histories that lag the block which could last have accepted the order
+const SUBMIT_EXPIRY_MARGIN_MS: u64 = 30_000;
+
+const SUBMIT_EXPIRY_REJECTION_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_SUBMIT_EXPIRY";
+
+/// When an unanswered submit can no longer be accepted, by local and by venue time.
+#[derive(Clone, Copy, Debug)]
+struct SubmitDeadline {
+    passed_ms: u64,
+    rejection_reason: &'static str,
+}
+
+impl SubmitDeadline {
+    // The venue refuses an action processed after its signed `expiresAfter`
+    fn signed(expires_after_ms: u64) -> Self {
+        Self {
+            passed_ms: expires_after_ms + SUBMIT_EXPIRY_MARGIN_MS,
+            rejection_reason: SUBMIT_EXPIRY_REJECTION_REASON,
+        }
+    }
+
+    // Without a known expiry only the nonce window bounds the submit
+    fn nonce(submitted_ms: u64) -> Self {
+        Self {
+            passed_ms: submitted_ms + NONCE_PAST_WINDOW_MS + NONCE_EXPIRY_MARGIN_MS,
+            rejection_reason: NONCE_EXPIRY_REJECTION_REASON,
+        }
+    }
+}
+
 /// An unacknowledged reduce-only IOC submit selected for venue absence verification.
 #[derive(Clone, Debug)]
 struct UnackedSubmitRecovery {
@@ -3954,7 +4006,7 @@ struct UnackedSubmitRecovery {
     coin: Ustr,
     cloid: Cloid,
     submitted_ms: u64,
-    latest_submitted_ms: u64,
+    deadline: SubmitDeadline,
     context: Option<OrderContext>,
     // Earlier filled orders on the instrument, as (oid, cloid), tying the queried address to the
     // account that traded them
@@ -3997,23 +4049,24 @@ fn acquire_submit_recovery<'a>(
     Some(SubmitRecoveryPermit { gate })
 }
 
-fn nonce_expiry_ms(submitted_ms: u64) -> u64 {
-    submitted_ms + NONCE_PAST_WINDOW_MS + NONCE_EXPIRY_MARGIN_MS
+// Whether the order is a standalone reduce-only IOC, whose lost answer absence at the venue settles
+fn is_standalone_reduce_only_ioc(order: &OrderAny) -> bool {
+    matches!(order.order_type(), OrderType::Market | OrderType::Limit)
+        && order.time_in_force() == TimeInForce::Ioc
+        && order.is_reduce_only()
+        && !order.is_quote_quantity()
+        && !order.is_contingency()
+        && order.linked_order_ids().is_none()
+        && order.parent_order_id().is_none()
+        && order.order_list_id().is_none()
+        && order.emulation_trigger().is_none()
 }
 
 // Returns the earliest and latest submit times in milliseconds of an order that was submitted
 // once as a standalone reduce-only IOC and has had no venue acknowledgement, fill, or amendment
 fn unacked_reduce_only_ioc_submit_ms(order: &OrderAny) -> Option<(u64, u64)> {
     if order.status() != OrderStatus::Submitted
-        || !matches!(order.order_type(), OrderType::Market | OrderType::Limit)
-        || order.time_in_force() != TimeInForce::Ioc
-        || !order.is_reduce_only()
-        || order.is_quote_quantity()
-        || order.is_contingency()
-        || order.linked_order_ids().is_some()
-        || order.parent_order_id().is_some()
-        || order.order_list_id().is_some()
-        || order.emulation_trigger().is_some()
+        || !is_standalone_reduce_only_ioc(order)
         || order.venue_order_id().is_some()
         || !order.venue_order_ids().is_empty()
         || !order.filled_qty().is_zero()
@@ -4124,7 +4177,7 @@ async fn resolve_unacked_submit(
         order.instrument_id(),
         client_order_id,
         account_id,
-        Ustr::from(NONCE_EXPIRY_REJECTION_REASON),
+        Ustr::from(recovery.deadline.rejection_reason),
         UUID4::new(),
         ts_now,
         ts_now,
@@ -4132,7 +4185,7 @@ async fn resolve_unacked_submit(
         false,
     );
 
-    log::warn!("Rejecting unacknowledged order: absent at venue after its submit nonce expired");
+    log::warn!("Rejecting unacknowledged order: absent at venue after its submit expired");
 
     // An undelivered rejection leaves the order to a later query
     match emitter.try_send_order_event(OrderEventAny::Rejected(rejected)) {
@@ -4143,9 +4196,10 @@ async fn resolve_unacked_submit(
     }
 }
 
-// Proves that the submit was never accepted and can no longer be: its nonce has expired by venue
-// time, the order is absent from open orders, order history, and fills of the address shown to
-// hold this account's earlier orders, and the instrument holds no position or open order.
+// Proves that the submit was never accepted and can no longer be: its deadline has passed by venue
+// time, and the order is absent from order history and fills of the address shown to hold this
+// account's earlier orders. The caller found it absent from open orders. The position it should
+// have closed may still be open: that is what an exit waiting for this answer looks like.
 // Request errors are reduced to a reason so venue responses are never logged.
 async fn verify_unacked_submit(
     http_client: &HyperliquidHttpClient,
@@ -4157,9 +4211,9 @@ async fn verify_unacked_submit(
         return Err("queried address does not match the execution account");
     }
 
-    let expiry_ms = nonce_expiry_ms(recovery.latest_submitted_ms);
-    if now_ms < expiry_ms {
-        return Err("submit nonce not yet expired by local time");
+    let passed_ms = recovery.deadline.passed_ms;
+    if now_ms < passed_ms {
+        return Err("submit not yet expired by local time");
     }
 
     let state: ClearinghouseState = serde_json::from_value(
@@ -4171,36 +4225,12 @@ async fn verify_unacked_submit(
     .map_err(|_| "unrecognized clearinghouse state")?;
     let venue_ms = state.time.ok_or("clearinghouse state has no venue time")?;
 
-    if venue_ms < expiry_ms {
-        return Err("submit nonce not yet expired by venue time");
+    if venue_ms < passed_ms {
+        return Err("submit not yet expired by venue time");
     }
 
     if venue_ms.abs_diff(now_ms) > VENUE_CLOCK_TOLERANCE_MS {
         return Err("local clock deviates from venue time");
-    }
-
-    if state
-        .asset_positions
-        .iter()
-        .any(|position| position.position.coin == recovery.coin && !position.position.szi.is_zero())
-    {
-        return Err("instrument position is open");
-    }
-
-    let open_orders: Vec<WsBasicOrderData> = serde_json::from_value(
-        http_client
-            .info_frontend_open_orders(account_address)
-            .await
-            .map_err(|_| "open orders request failed")?,
-    )
-    .map_err(|_| "unrecognized open orders")?;
-
-    for order in &open_orders {
-        if order.coin == recovery.coin
-            || parse_venue_cloid(order.cloid.as_ref())? == Some(recovery.cloid)
-        {
-            return Err("instrument has an open order");
-        }
     }
 
     // Fills before history, so the history covers the order of every fill read
@@ -4750,7 +4780,7 @@ async fn submit_cancel_action(
     clock: &'static AtomicTime,
 ) {
     match ws_client
-        .post_action_command(http_client, &action)
+        .post_action_command(http_client, &action, None)
         .await
         .map_err(classify_post_failure)
     {
@@ -5021,7 +5051,7 @@ async fn post_order_batch(
     );
 
     match ws_client
-        .post_action_command(http_client, &action)
+        .post_action_command(http_client, &action, None)
         .await
         .map_err(classify_post_failure)
     {
@@ -9251,7 +9281,7 @@ mod tests {
             fast: None,
         };
         let failure = client
-            .post_action_command(&signer, &action)
+            .post_action_command(&signer, &action, None)
             .await
             .map_err(classify_post_failure)
             .unwrap_err();
@@ -9297,7 +9327,7 @@ mod tests {
             for action in &actions {
                 outcomes.push(
                     client
-                        .post_action_command(&signer, action)
+                        .post_action_command(&signer, action, None)
                         .await
                         .map_err(classify_post_failure),
                 );
