@@ -70,8 +70,8 @@ use nautilus_execution::{
         generate_reconciliation_order_snapshot_events_with_commission,
         incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
         initialize_external_order_price, inverse_reconciliation_price_ceiling,
-        mark_lifecycle_replacement_fill, position_prices_match, preserve_order_amendment,
-        process_mass_status_for_reconciliation,
+        is_replayed_canceled_order_report, mark_lifecycle_replacement_fill, position_prices_match,
+        preserve_order_amendment, process_mass_status_for_reconciliation,
         process_mass_status_for_reconciliation_without_synthetic_reports,
         reconcile_order_report_with_commission, should_reconciliation_update,
     },
@@ -842,6 +842,7 @@ impl ExecutionManager {
         let mut open_orders_initialized = 0_usize;
         let mut orders_skipped_no_instrument = 0_usize;
         let mut orders_skipped_duplicate = 0_usize;
+        let mut canceled_orders_open_at_venue = IndexSet::new();
         let mut fills_applied = 0_usize;
         let mut fill_queue = ReconciliationFillQueue::default();
 
@@ -873,6 +874,14 @@ impl ExecutionManager {
         }) {
             if self.should_skip_order_report(report) {
                 orders_skipped_filtered += 1;
+                continue;
+            }
+
+            if is_replayed_canceled_order_report(&self.cache(), report)
+                && fill_reports
+                    .get(&report.venue_order_id)
+                    .is_none_or(Vec::is_empty)
+            {
                 continue;
             }
 
@@ -977,6 +986,13 @@ impl ExecutionManager {
                 );
 
                 drop(engine_ref);
+
+                // Reconciliation never reopens a terminal order
+                if order.status() == OrderStatus::Canceled
+                    && report.order_status == OrderStatus::Accepted
+                {
+                    canceled_orders_open_at_venue.insert(order.client_order_id());
+                }
 
                 orders_reconciled += usize::from(!order_events.is_empty());
                 fills_applied += order_events
@@ -1299,6 +1315,13 @@ impl ExecutionManager {
 
         if orders_skipped_no_instrument > 0 {
             log::warn!("{orders_skipped_no_instrument} orders skipped (instrument not in cache)");
+        }
+
+        if !canceled_orders_open_at_venue.is_empty() {
+            log::warn!(
+                "{} cached CANCELED order(s) remain CANCELED while {venue} reports them ACCEPTED",
+                canceled_orders_open_at_venue.len(),
+            );
         }
 
         if !dropped_fill_groups.is_empty() {
@@ -2467,7 +2490,10 @@ impl ExecutionManager {
         failed_clients: &IndexSet<ClientId>,
         clients: &[&dyn ExecutionClient],
     ) -> OpenOrderReconciliationResult {
-        all_reports.retain(|sourced| !self.should_skip_order_report(&sourced.report));
+        all_reports.retain(|sourced| {
+            !self.should_skip_order_report(&sourced.report)
+                && !is_replayed_canceled_order_report(&self.cache(), &sourced.report)
+        });
         let mut venue_reported_ids = IndexSet::new();
 
         for sourced in &all_reports {
@@ -2740,7 +2766,15 @@ impl ExecutionManager {
         for result in results {
             let client_order_id = result.client_order_id;
             self.remove_targeted_order_queries(&[client_order_id]);
+
             if let Some(report) = result.report {
+                // A replay for a different order leaves this query unresolved
+                if result.fills.is_empty()
+                    && is_replayed_canceled_order_report(&self.cache(), &report)
+                {
+                    continue;
+                }
+
                 self.order_recon_retries.shift_remove(&client_order_id);
                 self.order_coverage_warnings.shift_remove(&client_order_id);
 

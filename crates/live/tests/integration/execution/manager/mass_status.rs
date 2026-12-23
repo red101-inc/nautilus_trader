@@ -3229,6 +3229,85 @@ async fn test_mass_status_matches_order_by_venue_order_id_with_mismatched_client
     }
 }
 
+#[rstest]
+#[case::old_cancel("101", OrderStatus::Accepted)]
+#[case::current_cancel("102", OrderStatus::Canceled)]
+#[case::unindexed_cancel("104", OrderStatus::Canceled)]
+#[tokio::test]
+async fn test_mass_status_cancel_with_reused_cloid(
+    #[case] venue_order_id: &str,
+    #[case] expected: OrderStatus,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+    insert_reused_cloid_orders(&ctx);
+    let mass_status = create_mass_status(
+        vec![reused_cloid_report(
+            venue_order_id,
+            OrderStatus::Canceled,
+            "5.0",
+        )],
+        vec![],
+    );
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    if expected == OrderStatus::Accepted {
+        assert_reused_cloid_open(&ctx, &result.events);
+    } else {
+        assert!(matches!(
+            result.events.last(),
+            Some(OrderEventAny::Canceled(canceled)) if canceled.client_order_id == "C".into()
+        ));
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_warns_canceled_orders_open_at_venue() {
+    let _guard = MANAGER_LOG_TEST_LOCK.lock().await;
+    install_manager_log_capture();
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+    let mut reports = Vec::new();
+
+    for (client_order_id, venue_order_id) in [("O-STALE-1", "201"), ("O-STALE-2", "202")] {
+        insert_accepted_limit_order(
+            &ctx,
+            client_order_id.into(),
+            venue_order_id.into(),
+            test_client_id(),
+        );
+        let order = ctx.get_order(&client_order_id.into()).unwrap();
+        let canceled = TestOrderEventStubs::canceled(&order, test_account_id(), None);
+        ctx.cache.borrow_mut().update_order(&canceled).unwrap();
+        let mut report = reused_cloid_report(venue_order_id, OrderStatus::Accepted, "10.0");
+        report.client_order_id = Some(client_order_id.into());
+        reports.push(report);
+    }
+    let client = MockExecutionClient::new(reports.clone());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&create_mass_status(reports, vec![]), &ctx.exec_engine);
+    let startup_warnings = std::mem::take(&mut *MANAGER_LOG_CAPTURE.messages.lock());
+    let periodic = ctx.manager.check_open_orders(&[&client]).await;
+
+    assert!(result.events.is_empty() && periodic.is_empty());
+
+    for client_order_id in ["O-STALE-1", "O-STALE-2"] {
+        let order = ctx.get_order(&client_order_id.into()).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+    }
+    assert_eq!(
+        startup_warnings,
+        ["2 cached CANCELED order(s) remain CANCELED while BINANCE reports them ACCEPTED"]
+    );
+    assert!(MANAGER_LOG_CAPTURE.messages.lock().is_empty());
+}
+
 #[tokio::test]
 async fn test_reconcile_mass_status_indexes_venue_order_id_for_accepted_orders() {
     // Test that venue_order_id is properly indexed during reconciliation for orders

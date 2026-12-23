@@ -18,6 +18,7 @@
 
 use std::cmp::Ordering;
 
+use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{
@@ -9667,4 +9668,114 @@ fn test_market_report_reconciles_matched_quantity_with_report_price(instrument: 
     assert_eq!(after.filled_qty(), Quantity::from(10));
     assert_eq!(after.leaves_qty(), Quantity::from(0));
     assert_eq!(after.price(), None);
+}
+
+fn cache_accepted_order(
+    cache: &mut Cache,
+    client_order_id: &str,
+    venue_order_id: &str,
+) -> OrderAny {
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(audusd_sim().id)
+        .client_order_id(ClientOrderId::from(client_order_id))
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    let account_id = AccountId::from("SIM-001");
+    cache.add_order(order.clone(), None, None, false).unwrap();
+    cache
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    cache
+        .update_order(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            VenueOrderId::from(venue_order_id),
+        ))
+        .unwrap()
+}
+
+#[rstest]
+#[case::replayed_cancel("C", "101", OrderStatus::Canceled, 0, "SIM-001", "canceled", true)]
+#[case::owner_named("A", "101", OrderStatus::Canceled, 0, "SIM-001", "canceled", false)]
+#[case::current_venue_order_id("C", "102", OrderStatus::Canceled, 0, "SIM-001", "canceled", false)]
+#[case::unindexed_venue_order_id(
+    "C",
+    "104",
+    OrderStatus::Canceled,
+    0,
+    "SIM-001",
+    "canceled",
+    false
+)]
+#[case::accepted("C", "101", OrderStatus::Accepted, 0, "SIM-001", "canceled", false)]
+#[case::expired("C", "101", OrderStatus::Expired, 0, "SIM-001", "canceled", false)]
+#[case::report_filled("C", "101", OrderStatus::Canceled, 10, "SIM-001", "canceled", false)]
+#[case::other_account("C", "101", OrderStatus::Canceled, 0, "SIM-002", "canceled", false)]
+#[case::owner_open("C", "101", OrderStatus::Canceled, 0, "SIM-001", "open", false)]
+#[case::owner_filled("C", "101", OrderStatus::Canceled, 0, "SIM-001", "filled", false)]
+fn test_is_replayed_canceled_order_report(
+    #[case] client_order_id: &str,
+    #[case] venue_order_id: &str,
+    #[case] status: OrderStatus,
+    #[case] filled_qty: u64,
+    #[case] account_id: &str,
+    #[case] owner_state: &str,
+    #[case] expected: bool,
+) {
+    let account = AccountId::from("SIM-001");
+    let mut cache = Cache::default();
+    let mut owner = cache_accepted_order(&mut cache, "A", "101");
+
+    if owner_state == "filled" {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let filled = TestOrderEventStubs::filled(
+            &owner,
+            &instrument,
+            None,
+            None,
+            None,
+            Some(Quantity::from(10)),
+            None,
+            None,
+            None,
+            Some(account),
+        );
+        owner = cache.update_order(&filled).unwrap();
+    }
+
+    if owner_state != "open" {
+        let mut canceled = TestOrderEventStubs::canceled(&owner, account, None);
+
+        if let OrderEventAny::Canceled(event) = &mut canceled {
+            event.ts_event = UnixNanos::from(500_000);
+        }
+
+        cache.update_order(&canceled).unwrap();
+    }
+    cache_accepted_order(&mut cache, "C", "102");
+    let mut report = create_test_order_report(
+        ClientOrderId::from(client_order_id),
+        VenueOrderId::from(venue_order_id),
+        audusd_sim().id,
+        OrderType::Limit,
+        status,
+        Quantity::from(50),
+        Quantity::from(filled_qty),
+    );
+    report.account_id = AccountId::from(account_id);
+
+    assert_eq!(is_replayed_canceled_order_report(&cache, &report), expected);
+
+    if status == OrderStatus::Accepted {
+        // A late acceptance can otherwise overwrite the replacement's size and trigger
+        report.ts_accepted = UnixNanos::from(400_000);
+        report.ts_last = report.ts_accepted;
+        assert!(is_replayed_canceled_order_report(&cache, &report));
+        report.ts_last = UnixNanos::from(500_000);
+        assert!(is_replayed_canceled_order_report(&cache, &report));
+    }
+
+    report.instrument_id = InstrumentId::from("GBP/USD.SIM");
+    assert!(!is_replayed_canceled_order_report(&cache, &report));
 }
