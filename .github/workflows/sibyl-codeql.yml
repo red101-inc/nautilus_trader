@@ -53,7 +53,10 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     needs: scope
-    runs-on: nscloud-ubuntu-24.04-amd64-16x32
+    # Merging waits for the scan of a pull request, so it takes the 16-core runner. Nothing waits for
+    # the scan after a merge or the weekly one: the standard runner is free for this public repository
+    # and takes about three hours for Rust instead of 50 minutes.
+    runs-on: ${{ github.event_name == 'pull_request' && 'nscloud-ubuntu-24.04-amd64-16x32' || 'ubuntu-24.04' }}
     permissions:
       contents: read
       security-events: write
