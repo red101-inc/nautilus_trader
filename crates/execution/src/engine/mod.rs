@@ -102,9 +102,9 @@ use crate::{
         generate_external_order_status_events, generate_reconciliation_order_events,
         generate_reconciliation_order_pre_fill_events,
         generate_reconciliation_order_snapshot_events, initialize_external_order_price,
-        is_lifecycle_replacement_fill, is_synthetic_position_fill,
-        needs_external_order_price_placeholder, preserve_order_amendment,
-        reconcile_fill_report as reconcile_fill, snapshot_covering_fill,
+        is_lifecycle_replacement_fill, is_replayed_canceled_order_report,
+        is_synthetic_position_fill, needs_external_order_price_placeholder,
+        preserve_order_amendment, reconcile_fill_report as reconcile_fill, snapshot_covering_fill,
     },
 };
 
@@ -1089,6 +1089,10 @@ impl ExecutionEngine {
 
         let cache = self.cache.borrow();
 
+        if is_replayed_canceled_order_report(&cache, report) {
+            return;
+        }
+
         let order = report
             .client_order_id
             .and_then(|id| cache.order(&id).map(|o| o.clone()))
@@ -1740,6 +1744,11 @@ impl ExecutionEngine {
         }
 
         let cache = self.cache.borrow();
+
+        if fills.is_empty() && is_replayed_canceled_order_report(&cache, report) {
+            return;
+        }
+
         let order = report
             .client_order_id
             .and_then(|id| cache.order(&id).map(|o| o.clone()))

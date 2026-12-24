@@ -20,7 +20,7 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
-use nautilus_common::enums::LogColor;
+use nautilus_common::{cache::Cache, enums::LogColor};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderStatus, OrderType},
@@ -1485,6 +1485,47 @@ pub(crate) fn is_superseded_terminal_report(order: &OrderAny, report: &OrderStat
             .venue_order_ids()
             .iter()
             .any(|venue_order_id| **venue_order_id == report.venue_order_id)
+}
+
+/// Identifies a replay of a cancellation or an earlier acceptance of the same venue order.
+///
+/// A replacement can inherit the original raw client order ID. The venue ID must belong
+/// to a separate canceled order on this account and instrument, with no history on the
+/// order matched by client ID. Callers must still reconcile any accompanying fills.
+#[must_use]
+pub fn is_replayed_canceled_order_report(cache: &Cache, report: &OrderStatusReport) -> bool {
+    if !matches!(
+        report.order_status,
+        OrderStatus::Canceled | OrderStatus::Accepted
+    ) || !report.filled_qty.is_zero()
+    {
+        return false;
+    }
+
+    let Some(order) = report.client_order_id.and_then(|id| cache.order(&id)) else {
+        return false;
+    };
+
+    if order.venue_order_id().is_none() || order.venue_order_id() == Some(report.venue_order_id) {
+        return false;
+    }
+
+    let Some(owner) = cache
+        .client_order_id(&report.venue_order_id)
+        .and_then(|id| cache.order(id))
+    else {
+        return false;
+    };
+    let held = |order: &OrderAny| order.venue_order_ids().contains(&&report.venue_order_id);
+
+    owner.client_order_id() != order.client_order_id()
+        && owner.status() == OrderStatus::Canceled
+        && owner.filled_qty().is_zero()
+        && owner.instrument_id() == report.instrument_id
+        && owner.account_id() == Some(report.account_id)
+        && (report.order_status == OrderStatus::Canceled || report.ts_last <= owner.ts_last())
+        && held(&owner)
+        && !held(&order)
 }
 
 fn pending_terminal_quantity_update(order: &OrderAny, report: &OrderStatusReport) -> bool {

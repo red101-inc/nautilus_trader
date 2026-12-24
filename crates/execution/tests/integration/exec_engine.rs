@@ -18375,6 +18375,79 @@ fn test_reconcile_order_status_report_finds_order_by_venue_order_id(
     assert_eq!(order.status(), OrderStatus::Canceled);
 }
 
+#[rstest]
+#[case::old_cancel(Some("C"), "101", OrderStatus::Accepted)]
+#[case::old_cancel_by_venue_id(None, "101", OrderStatus::Accepted)]
+#[case::current_cancel(Some("C"), "102", OrderStatus::Canceled)]
+#[case::unindexed_cancel(Some("C"), "104", OrderStatus::Canceled)]
+fn test_cancel_replay_with_reused_cloid(
+    mut execution_engine: ExecutionEngine,
+    #[case] cancel_client_order_id: Option<&str>,
+    #[case] cancel_venue_order_id: &str,
+    #[case] expected: OrderStatus,
+    #[values(false, true)] bundled: bool,
+) {
+    // C on venue order 102 reuses the raw client order ID of the canceled A on 101
+    let instrument = audusd_sim();
+    let account_id = AccountId::test_default();
+    let owner = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("A"))
+        .quantity(Quantity::from(50_000))
+        .price(Price::from("1.00000"))
+        .build();
+    let mut cache = execution_engine.cache().borrow_mut();
+    cache.add_instrument(instrument.clone().into()).unwrap();
+    cache.add_order(owner.clone(), None, None, true).unwrap();
+    drop(cache);
+    execution_engine.process(&TestOrderEventStubs::submitted(&owner, account_id));
+    execution_engine.process(&TestOrderEventStubs::accepted(
+        &owner,
+        account_id,
+        VenueOrderId::from("101"),
+    ));
+    execution_engine.process(&TestOrderEventStubs::canceled(&owner, account_id, None));
+    let report = |client_order_id: Option<&str>, venue_order_id, status, quantity| {
+        create_order_status_report(
+            client_order_id.map(ClientOrderId::from),
+            VenueOrderId::from(venue_order_id),
+            instrument.id(),
+            status,
+            Quantity::from(quantity),
+            Quantity::from(0),
+        )
+    };
+    let accepted = report(Some("C"), "102", OrderStatus::Accepted, 100_000);
+    let cancel = report(
+        cancel_client_order_id,
+        cancel_venue_order_id,
+        OrderStatus::Canceled,
+        50_000,
+    );
+
+    // The second pass replays the acceptance, which must not revive a canceled order
+    for _ in 0..2 {
+        execution_engine.reconcile_order_status_report(&accepted);
+        if bundled {
+            execution_engine.reconcile_order_with_fills(&cancel, &[]);
+        } else {
+            execution_engine.reconcile_order_status_report(&cancel);
+        }
+    }
+
+    let cache = execution_engine.cache().borrow();
+    let order = cache.order(&ClientOrderId::from("C")).unwrap();
+    assert_eq!(order.status(), expected);
+    if expected == OrderStatus::Accepted {
+        assert_eq!(order.quantity(), Quantity::from(100_000));
+        assert_eq!(order.leaves_qty(), Quantity::from(100_000));
+        assert_eq!(order.event_count(), 2);
+    }
+    let owner = cache.order(&owner.client_order_id()).unwrap();
+    assert_eq!(owner.status(), OrderStatus::Canceled);
+    assert_eq!(owner.quantity(), Quantity::from(50_000));
+}
+
 fn create_fill_report(
     instrument_id: InstrumentId,
     client_order_id: Option<ClientOrderId>,

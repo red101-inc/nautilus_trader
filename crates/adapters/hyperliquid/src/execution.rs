@@ -3664,13 +3664,52 @@ fn resolve_order_legs(
     dispatch_state: &WsDispatchState,
 ) -> Vec<OrderStatusReport> {
     let newest_legs = newest_resting_legs(&reports, dispatch_state);
+    let mut newest_untracked_open: AHashMap<(AccountId, InstrumentId, ClientOrderId), u64> =
+        AHashMap::new();
+
+    for report in &reports {
+        if report.order_status != OrderStatus::Accepted {
+            continue;
+        }
+
+        let Some(client_order_id) = report.client_order_id else {
+            continue;
+        };
+
+        // Tracked orders already have a leg history. Only a raw cloid can span external legs.
+        if !newest_legs.contains_key(&client_order_id)
+            && Cloid::from_hex(client_order_id.as_str()).is_ok()
+        {
+            let oid = venue_oid(report.venue_order_id);
+            newest_untracked_open
+                .entry((report.account_id, report.instrument_id, client_order_id))
+                .and_modify(|newest| *newest = (*newest).max(oid))
+                .or_insert(oid);
+        }
+    }
+
     let mut resolved = Vec::with_capacity(reports.len());
 
-    for report in reports {
+    for mut report in reports {
         let Some((client_order_id, newest)) = report
             .client_order_id
             .and_then(|id| newest_legs.get(&id).map(|newest| (id, *newest)))
         else {
+            // A raw cloid can now identify the open replacement. Route the old cancel by venue
+            // order ID alone, preserving the cloid when dispatch needs it to suppress a replay.
+            if report.order_status == OrderStatus::Canceled
+                && report.filled_qty.is_zero()
+                && let Some(id) = report.client_order_id
+                && !dispatch_state.filled_orders.contains(&id)
+                && !dispatch_state.terminal_cloid_seen(&id.inner())
+                && let Ok(oid) = report.venue_order_id.as_str().parse::<u64>()
+                && newest_untracked_open
+                    .get(&(report.account_id, report.instrument_id, id))
+                    .is_some_and(|newest| oid < *newest)
+            {
+                report.client_order_id = None;
+            }
+
             resolved.push(report);
             continue;
         };
@@ -7326,6 +7365,191 @@ mod tests {
         assert_eq!(order.filled_qty(), Quantity::from("0.00006"));
         assert_eq!(order.leaves_qty(), Quantity::from("0.00014"));
         assert_eq!(state.pending_modify(&cid), None);
+    }
+
+    const RAW_CLOID: &str = "0x72a3c2f2de33c2c74640ad7f8d11ed74";
+
+    // An untracked cloid whose older leg was canceled unfilled and whose newer leg rests
+    fn untracked_cancel_then_accept() -> Vec<OrderStatusReport> {
+        vec![
+            make_status_report(Some(RAW_CLOID), "101", OrderStatus::Canceled),
+            make_status_report(Some(RAW_CLOID), "102", OrderStatus::Accepted),
+        ]
+    }
+
+    #[rstest]
+    fn test_recovery_detaches_superseded_untracked_cancel() {
+        let ws_client = make_ws_client();
+        let http_client = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids = FifoCache::new();
+
+        let reports = resolve_order_legs(untracked_cancel_then_accept(), &state);
+
+        let identities: Vec<_> = reports
+            .iter()
+            .map(|report| {
+                (
+                    report.venue_order_id,
+                    report.order_status,
+                    report.client_order_id,
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            vec![
+                (VenueOrderId::new("101"), OrderStatus::Canceled, None),
+                (
+                    VenueOrderId::new("102"),
+                    OrderStatus::Accepted,
+                    Some(ClientOrderId::new(RAW_CLOID)),
+                ),
+            ]
+        );
+
+        for report in reports {
+            handle_execution_report(
+                ExecutionReport::Order(report),
+                &state,
+                &emitter,
+                &ws_client,
+                &http_client,
+                &mut pending_cloids,
+                UnixNanos::default(),
+            );
+        }
+
+        let forwarded: Vec<_> = drain_events(&mut rx)
+            .into_iter()
+            .map(|event| match event {
+                ExecutionEvent::Report(EngineExecutionReport::Order(report)) => {
+                    (report.venue_order_id, report.client_order_id)
+                }
+                event => panic!("expected an order status report, received {event:?}"),
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![
+                (VenueOrderId::new("101"), None),
+                (
+                    VenueOrderId::new("102"),
+                    Some(ClientOrderId::new(RAW_CLOID)),
+                ),
+            ]
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CancelControl {
+        LoneCancel,
+        NewestCancel,
+        FilledCancel,
+        Rejected,
+        NewerLegClosed,
+        OtherInstrument,
+        OtherAccount,
+        OtherCloid,
+        WithoutCloid,
+        NativeId,
+        Tracked,
+    }
+
+    #[rstest]
+    fn test_recovery_keeps_cancel_identity_without_newer_untracked_leg(
+        #[values(
+            CancelControl::LoneCancel,
+            CancelControl::NewestCancel,
+            CancelControl::FilledCancel,
+            CancelControl::Rejected,
+            CancelControl::NewerLegClosed,
+            CancelControl::OtherInstrument,
+            CancelControl::OtherAccount,
+            CancelControl::OtherCloid,
+            CancelControl::WithoutCloid,
+            CancelControl::NativeId,
+            CancelControl::Tracked
+        )]
+        control: CancelControl,
+    ) {
+        let state = WsDispatchState::new();
+        let mut reports = untracked_cancel_then_accept();
+
+        match control {
+            CancelControl::LoneCancel => {
+                reports.pop();
+            }
+            CancelControl::NewestCancel => reports[0].venue_order_id = VenueOrderId::new("103"),
+            CancelControl::FilledCancel => reports[0].filled_qty = Quantity::from("0.00004"),
+            CancelControl::Rejected => reports[0].order_status = OrderStatus::Rejected,
+            CancelControl::NewerLegClosed => reports[1].order_status = OrderStatus::Canceled,
+            CancelControl::OtherInstrument => {
+                reports[1].instrument_id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+            }
+            CancelControl::OtherAccount => {
+                reports[1].account_id = AccountId::from("HYPERLIQUID-002");
+            }
+            CancelControl::OtherCloid => {
+                reports[1].client_order_id =
+                    Some(ClientOrderId::new("0x0000000000000000000000000000beef"));
+            }
+            CancelControl::WithoutCloid => {
+                reports[0].client_order_id = None;
+                reports[1].client_order_id = None;
+            }
+            CancelControl::NativeId => {
+                reports[0].client_order_id = Some(ClientOrderId::new("O-NATIVE"));
+                reports[1].client_order_id = Some(ClientOrderId::new("O-NATIVE"));
+            }
+            CancelControl::Tracked => {
+                state.register_context(test_context(ClientOrderId::new(RAW_CLOID)));
+            }
+        }
+        let expected: Vec<_> = reports
+            .iter()
+            .map(|report| (report.venue_order_id, report.client_order_id))
+            .collect();
+
+        let resolved: Vec<_> = resolve_order_legs(reports, &state)
+            .into_iter()
+            .map(|report| (report.venue_order_id, report.client_order_id))
+            .collect();
+
+        assert_eq!(resolved, expected);
+    }
+
+    #[rstest]
+    fn test_recovery_keeps_terminal_raw_cloid_suppressed() {
+        let ws_client = make_ws_client();
+        let http_client = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids = FifoCache::new();
+        state.insert_terminal_cloid(Ustr::from(RAW_CLOID));
+
+        let reports = resolve_order_legs(untracked_cancel_then_accept(), &state);
+
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.client_order_id == Some(ClientOrderId::new(RAW_CLOID)))
+        );
+
+        for report in reports {
+            handle_execution_report(
+                ExecutionReport::Order(report),
+                &state,
+                &emitter,
+                &ws_client,
+                &http_client,
+                &mut pending_cloids,
+                UnixNanos::default(),
+            );
+        }
+
+        assert!(drain_events(&mut rx).is_empty());
     }
 
     #[rstest]

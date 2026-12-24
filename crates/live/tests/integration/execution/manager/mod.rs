@@ -1059,6 +1059,41 @@ fn insert_accepted_limit_order_for_instrument(
     ctx.cache.borrow_mut().update_order(&accepted).unwrap();
 }
 
+/// Caches order A canceled on venue order `101` and order C, reusing its raw client order ID, on `102`.
+fn insert_reused_cloid_orders(ctx: &TestContext) {
+    insert_accepted_limit_order(ctx, "A".into(), "101".into(), test_client_id());
+    let owner = ctx.get_order(&"A".into()).unwrap();
+    let canceled = TestOrderEventStubs::canceled(&owner, test_account_id(), None);
+    ctx.cache.borrow_mut().update_order(&canceled).unwrap();
+    insert_accepted_limit_order(ctx, "C".into(), "102".into(), test_client_id());
+}
+
+fn reused_cloid_report(
+    venue_order_id: &str,
+    status: OrderStatus,
+    quantity: &str,
+) -> OrderStatusReport {
+    create_order_report(
+        Some("C".into()),
+        venue_order_id.into(),
+        test_instrument_id(),
+        status,
+        Quantity::from(quantity),
+        Quantity::from("0.0"),
+    )
+    .with_price(Price::from("100.0"))
+}
+
+fn assert_reused_cloid_open(ctx: &TestContext, events: &[OrderEventAny]) {
+    assert!(events.is_empty(), "{events:?}");
+    let order = ctx.get_order(&"C".into()).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.quantity(), Quantity::from("10.0"));
+    assert_eq!(order.leaves_qty(), Quantity::from("10.0"));
+    let owner = ctx.get_order(&"A".into()).unwrap();
+    assert_eq!(owner.status(), OrderStatus::Canceled);
+}
+
 enum PositionRequestMutation {
     Add {
         cache: Rc<RefCell<Cache>>,

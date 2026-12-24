@@ -1273,6 +1273,47 @@ async fn test_check_open_orders_terminal_report_applies_fills(
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_open_check_old_cancel_keeps_reused_cloid_open() {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+    insert_reused_cloid_orders(&ctx);
+    let client = MockExecutionClient::new(vec![
+        reused_cloid_report("101", OrderStatus::Canceled, "5.0"),
+        reused_cloid_report("102", OrderStatus::Accepted, "10.0"),
+    ]);
+
+    let mut events = ctx.manager.check_open_orders(&[&client]).await;
+    events.extend(ctx.manager.check_open_orders(&[&client]).await);
+
+    assert_reused_cloid_open(&ctx, &events);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_open_check_old_cancel_leaves_reused_cloid_missing() {
+    let mut ctx = TestContext::with_config(ExecutionManagerConfig {
+        open_check_threshold_ns: DurationNanos::ZERO,
+        open_check_missing_retries: 1,
+        open_check_open_only: false,
+        single_order_query_delay_ms: 0,
+        ..Default::default()
+    });
+    ctx.add_instrument(test_instrument());
+    insert_reused_cloid_orders(&ctx);
+    let old_cancel = reused_cloid_report("101", OrderStatus::Canceled, "5.0");
+    let client = MockExecutionClient::new(vec![old_cancel.clone()]).with_order_report(old_cancel);
+
+    let mut events = ctx.manager.check_open_orders(&[&client]).await;
+    events.extend(ctx.manager.check_open_orders(&[&client]).await);
+
+    // The old cancel neither covers C in the bulk report nor resolves its targeted query
+    assert_eq!(client.order_report_query_count.get(), 2);
+    assert_eq!(ctx.manager.recon_check_retry_count(&"C".into()), 2);
+    assert_reused_cloid_open(&ctx, &events);
+}
+
+#[rstest]
 #[case::client_id(true)]
 #[case::venue_id(false)]
 #[tokio::test]
