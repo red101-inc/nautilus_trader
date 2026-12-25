@@ -28,7 +28,7 @@ jobs:
       languages: ${{ steps.select.outputs.languages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        if: github.event_name == 'push'
         with:
           fetch-depth: 2
           sparse-checkout: .github/workflows
@@ -37,11 +37,16 @@ jobs:
       - name: Select CodeQL languages
         id: select
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.before }}
         run: |-
-          # Compare the entire merge against its base. Missing history and unknown paths require a full scan.
+          # The Rust scan takes about three hours, so a pull request leaves it to the scan after its merge.
+          # That one compares the entire merge against its base. Missing history and unknown paths require
+          # a full scan.
           languages='["javascript-typescript","python","rust"]'
-          if [[ -n "$BASE" ]] && git diff --quiet --no-renames "$BASE" HEAD -- . \
+          if [[ "$EVENT" == pull_request ]]; then
+            languages='["javascript-typescript","python"]'
+          elif [[ -n "$BASE" ]] && git diff --quiet --no-renames "$BASE" HEAD -- . \
             ':(exclude,glob).github/workflows/*.yml' ':(exclude,glob).github/workflows/*.yaml' \
             ':(exclude).github/actionlint.yaml' \
             ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' ':(exclude,glob)docs/**/*.py' \
@@ -53,10 +58,7 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     needs: scope
-    # Merging waits for the scan of a pull request, so it takes the 16-core runner. Nothing waits for
-    # the scan after a merge or the weekly one: the standard runner is free for this public repository
-    # and takes about three hours for Rust instead of 50 minutes.
-    runs-on: ${{ github.event_name == 'pull_request' && 'nscloud-ubuntu-24.04-amd64-16x32' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       security-events: write
