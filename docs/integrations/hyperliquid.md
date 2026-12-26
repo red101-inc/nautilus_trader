@@ -423,8 +423,8 @@ when flat positions are omitted from the reports. See
 
 `QueryOrder` and `GenerateOrderStatusReport` look up one order in this sequence:
 
-1. If the command carries a client order ID, search `frontendOpenOrders` for its CLOID. A match is
-   the live order, including a replacement under a new venue order ID.
+1. If the command carries a client order ID, search `frontendOpenOrders` on the instrument's perp dex
+   for its CLOID. A match is the live order, including a replacement under a new venue order ID.
 1. Look up the supplied or cached venue order ID, falling back to `orderStatus` when the order is
    no longer open.
 1. Without a venue order ID, query `orderStatus` by CLOID. This finds an order that closed before
@@ -433,15 +433,29 @@ when flat positions are omitted from the reports. See
 - **No match**: An empty open-order response alone does not establish absence. `unknownOid` means
   the status lookup found no order. `QueryOrder` emits no report; `GenerateOrderStatusReport`
   returns no report unless its CLOID search failed.
-- **Unanswered reduce-only IOC**: On native perpetuals the adapter signs `expiresAfter` ten seconds
-  ahead into a standalone reduce-only IOC. If its answer is lost, `QueryOrder` rejects the order once
-  local and venue time are 30 seconds past that expiry and the order is absent from order history and
-  fills, each reaching back before the submit. An open position does not prevent this, so an exit can
-  be sent again. The expiry is kept in memory: after a restart the two-day nonce window, plus an hour,
-  applies instead. Incomplete evidence leaves the order pending.
+- **Unanswered order**: `QueryOrder` rejects an order the venue can no longer accept, as described
+  below.
 - **Errors**: `QueryOrder` logs lookup failures. `GenerateOrderStatusReport` returns status-lookup
   errors, and returns a failed CLOID search as an error when the status lookup finds no order, so
   reconciliation does not treat a failed lookup as an absent order.
+
+#### Unanswered orders
+
+An order whose answer is lost stays `SUBMITTED`. For a perpetual, `QueryOrder` rejects it once local
+and venue time are 30 seconds past its [submit expiry](#submit-expiry) and all of the following hold:
+
+- The order is not open, and `orderStatus` returns `unknownOid`.
+- Order history and fills reach back before the submission without the order, and every later fill on
+  the instrument belongs to another order.
+- The order history holds an earlier order of this client on any instrument, which ties the queried
+  address to the account.
+- The venue position equals the cached position, and reconciliation has added no order on the
+  instrument since the submission. This check covers a fill that the histories lag behind on, and does
+  not apply to a reduce-only order.
+
+The deadline follows from the time of `OrderSubmitted`, so it also holds for an order restored after a
+restart. The order stays pending while evidence is missing or contradictory. Orders that are linked to
+others, were modified or emulated, or trade a spot or outcome market are never rejected this way.
 
 #### Reduce-only fill quantity
 
@@ -1286,6 +1300,17 @@ If no cached order maps that venue order ID, `GenerateFillReports` leaves `clien
 
 CLOIDs are hashes of Nautilus client order IDs. Without a retained cache, startup uses raw CLOIDs for external
 orders and cannot reconstruct the original IDs.
+
+### Submit expiry
+
+The adapter signs [`expiresAfter`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#expires-after)
+into every order it submits, alone or in a list. The venue refuses an order that arrives more than ten
+seconds after its submission. An order accepted in time rests as usual. Modifies and cancels carry no
+expiry.
+
+- **Clock**: Keep the local clock synchronized. The venue refuses every order from a clock that runs
+  more than ten seconds behind its own.
+- **Address limit**: The venue charges five times the usual address requests for an expired order.
 
 ### Scheduled cancellation
 

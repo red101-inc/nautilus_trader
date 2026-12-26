@@ -201,8 +201,6 @@ pub struct WsDispatchState {
     emitted_triggered: DashSet<ClientOrderId>,
     /// Tracked submissions whose POST response has not resolved yet.
     pending_submissions: DashSet<ClientOrderId>,
-    /// Signed `expiresAfter` (Unix milliseconds) of the submissions that carried one.
-    submit_expiries: DashMap<ClientOrderId, u64>,
     /// Submission-time rejections held until the POST path can preserve its
     /// more detailed venue error string.
     pending_submission_rejections: DashMap<ClientOrderId, OrderStatusReport>,
@@ -263,7 +261,6 @@ impl Default for WsDispatchState {
             emitted_accepted: DashSet::default(),
             emitted_triggered: DashSet::default(),
             pending_submissions: DashSet::default(),
-            submit_expiries: DashMap::new(),
             pending_submission_rejections: DashMap::new(),
             filled_orders: DashSet::default(),
             emitted_trades: Mutex::new(FifoCache::new()),
@@ -312,20 +309,6 @@ impl WsDispatchState {
     #[must_use]
     pub fn submission_pending(&self, client_order_id: &ClientOrderId) -> bool {
         self.pending_submissions.contains(client_order_id)
-    }
-
-    /// Records the `expiresAfter` signed into an order's submission.
-    ///
-    /// Kept in memory only: after a restart the order counts as sent without one.
-    pub fn record_submit_expiry(&self, client_order_id: ClientOrderId, expires_after_ms: u64) {
-        self.submit_expiries
-            .insert(client_order_id, expires_after_ms);
-    }
-
-    /// Returns the `expiresAfter` signed into the order's submission, if any.
-    #[must_use]
-    pub fn submit_expiry(&self, client_order_id: &ClientOrderId) -> Option<u64> {
-        self.submit_expiries.get(client_order_id).map(|r| *r)
     }
 
     /// Holds a submission-time rejection until the POST response resolves.
@@ -715,7 +698,6 @@ impl WsDispatchState {
         self.emitted_accepted.remove(client_order_id);
         self.emitted_triggered.remove(client_order_id);
         self.pending_submissions.remove(client_order_id);
-        self.submit_expiries.remove(client_order_id);
         self.pending_submission_rejections.remove(client_order_id);
         self.cached_venue_order_ids.remove(client_order_id);
         self.pending_modify_chains.remove(client_order_id);
