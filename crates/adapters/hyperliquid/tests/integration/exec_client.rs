@@ -9261,8 +9261,8 @@ async fn test_query_order_unknown_returns_silently() {
     client.disconnect().await.unwrap();
 }
 
-const NONCE_ANCHOR_OID: u64 = 800_001;
-const NONCE_CLOSE_OID: u64 = 800_002;
+const UNACKED_ANCHOR_OID: u64 = 800_001;
+const UNACKED_RETRY_OID: u64 = 800_002;
 const HOUR_MS: u64 = 3_600_000;
 const NONCE_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_NONCE_EXPIRY";
 const SUBMIT_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_SUBMIT_EXPIRY";
@@ -9277,7 +9277,7 @@ fn ms_to_nanos(ms: u64) -> UnixNanos {
     UnixNanos::from(ms * 1_000_000)
 }
 
-fn nonce_recovery_submitted(init: OrderInitialized, submitted_ms: u64) -> OrderAny {
+fn unacked_submitted(init: OrderInitialized, submitted_ms: u64) -> OrderAny {
     let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
     order
         .apply(OrderEventAny::Submitted(OrderSubmitted::new(
@@ -9295,8 +9295,8 @@ fn nonce_recovery_submitted(init: OrderInitialized, submitted_ms: u64) -> OrderA
 }
 
 // A reduce-only IOC whose submit outcome never arrived
-fn nonce_recovery_order(kind: &str, submitted_ms: u64) -> OrderAny {
-    let mut init = OrderInitialized::from(&make_limit_order("O-NONCE-CLOSE"));
+fn unacked_order(kind: &str, submitted_ms: u64) -> OrderAny {
+    let mut init = OrderInitialized::from(&make_limit_order("O-UNACKED-CLOSE"));
     init.order_side = OrderSide::Sell;
     init.quantity = Quantity::from("0.00100");
     init.time_in_force = TimeInForce::Ioc;
@@ -9311,31 +9311,31 @@ fn nonce_recovery_order(kind: &str, submitted_ms: u64) -> OrderAny {
         "spawned" => {
             init.order_type = OrderType::Market;
             init.price = None;
-            init.client_order_id = ClientOrderId::from("O-NONCE-CLOSE-E-1");
+            init.client_order_id = ClientOrderId::from("O-UNACKED-CLOSE-E-1");
             init.exec_algorithm_id = Some(ExecAlgorithmId::from("TWAP"));
-            init.exec_spawn_id = Some(ClientOrderId::from("O-NONCE-CLOSE"));
+            init.exec_spawn_id = Some(ClientOrderId::from("O-UNACKED-CLOSE"));
         }
         "limit" => {}
         "gtc" => init.time_in_force = TimeInForce::Gtc,
         "not_reduce_only" => init.reduce_only = false,
         "contingent" => {
             init.contingency_type = Some(ContingencyType::Oco);
-            init.linked_order_ids = Some(vec![ClientOrderId::from("O-NONCE-SIBLING")]);
+            init.linked_order_ids = Some(vec![ClientOrderId::from("O-UNACKED-SIBLING")]);
         }
         other => panic!("unknown order kind {other}"),
     }
 
-    nonce_recovery_submitted(init, submitted_ms)
+    unacked_submitted(init, submitted_ms)
 }
 
 // The filled order that opened the position, known locally before the close was submitted
-fn nonce_anchor_order(filled_ms: u64) -> OrderAny {
-    let mut init = OrderInitialized::from(&make_limit_order("O-NONCE-OPEN"));
+fn unacked_anchor_order(filled_ms: u64) -> OrderAny {
+    let mut init = OrderInitialized::from(&make_limit_order("O-UNACKED-OPEN"));
     init.quantity = Quantity::from("0.00100");
     init.price = Some(Price::from("90000.00"));
-    let mut order = nonce_recovery_submitted(init, filled_ms - 1_000);
+    let mut order = unacked_submitted(init, filled_ms - 1_000);
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let venue_order_id = VenueOrderId::from(NONCE_ANCHOR_OID.to_string().as_str());
+    let venue_order_id = VenueOrderId::from(UNACKED_ANCHOR_OID.to_string().as_str());
     order
         .apply(OrderEventAny::Accepted(OrderAccepted::new(
             order.trader_id(),
@@ -9358,7 +9358,7 @@ fn nonce_anchor_order(filled_ms: u64) -> OrderAny {
             order.client_order_id(),
             venue_order_id,
             account_id,
-            TradeId::new("nonce-anchor-1"),
+            TradeId::new("unacked-anchor-1"),
             OrderSide::Buy,
             OrderType::Limit,
             Quantity::from("0.00100"),
@@ -9377,7 +9377,7 @@ fn nonce_anchor_order(filled_ms: u64) -> OrderAny {
     order
 }
 
-fn nonce_history_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Value {
+fn unacked_history_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Value {
     let mut row = historical_order("BTC", oid);
     row["order"]["side"] = json!(side);
     row["order"]["timestamp"] = json!(ts_ms);
@@ -9388,7 +9388,7 @@ fn nonce_history_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> V
     row
 }
 
-fn nonce_fill_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Value {
+fn unacked_fill_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Value {
     let mut fill = user_fill("BTC", oid);
     fill["side"] = json!(side);
     fill["time"] = json!(ts_ms);
@@ -9397,7 +9397,7 @@ fn nonce_fill_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Valu
     fill
 }
 
-fn nonce_clearinghouse(time_ms: Option<u64>, szi: Option<&str>) -> Value {
+fn unacked_clearinghouse(time_ms: Option<u64>, szi: Option<&str>) -> Value {
     let positions: Vec<Value> = szi
         .map(|szi| {
             json!({
@@ -9443,7 +9443,7 @@ fn nonce_clearinghouse(time_ms: Option<u64>, szi: Option<&str>) -> Value {
     state
 }
 
-struct NonceRecoveryVenue {
+struct UnackedVenue {
     now_ms: u64,
     anchor_cloid: String,
     close_cloid: String,
@@ -9453,39 +9453,39 @@ struct NonceRecoveryVenue {
 
 // Venue state after the strategy closed the position with another order following an
 // unacknowledged reduce-only IOC
-fn nonce_recovery_venue(submitted_ms: u64) -> NonceRecoveryVenue {
-    let anchor_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-OPEN")).to_hex();
-    let close_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-RETRY")).to_hex();
+fn unacked_venue(submitted_ms: u64) -> UnackedVenue {
+    let anchor_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-OPEN")).to_hex();
+    let close_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-RETRY")).to_hex();
     let opened_ms = submitted_ms - 2 * HOUR_MS;
     let closed_ms = submitted_ms + 60_000;
 
-    NonceRecoveryVenue {
+    UnackedVenue {
         now_ms: realtime_ms(),
         history: vec![
-            nonce_history_row(NONCE_CLOSE_OID, Some(&close_cloid), "A", closed_ms),
-            nonce_history_row(NONCE_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms),
+            unacked_history_row(UNACKED_RETRY_OID, Some(&close_cloid), "A", closed_ms),
+            unacked_history_row(UNACKED_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms),
         ],
         fills: vec![
-            nonce_fill_row(NONCE_CLOSE_OID, Some(&close_cloid), "A", closed_ms + 1),
-            nonce_fill_row(NONCE_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms + 1),
+            unacked_fill_row(UNACKED_RETRY_OID, Some(&close_cloid), "A", closed_ms + 1),
+            unacked_fill_row(UNACKED_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms + 1),
         ],
         anchor_cloid,
         close_cloid,
     }
 }
 
-async fn install_nonce_recovery_venue(state: &TestServerState, venue: &NonceRecoveryVenue) {
+async fn install_unacked_venue(state: &TestServerState, venue: &UnackedVenue) {
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.order_status_response.lock().await = None;
     *state.perp_clearinghouse_response.lock().await =
-        Some(nonce_clearinghouse(Some(venue.now_ms), None));
+        Some(unacked_clearinghouse(Some(venue.now_ms), None));
     *state.historical_orders_response.lock().await = Some(json!(venue.history));
     *state.user_fills_response.lock().await = Some(json!(venue.fills));
 }
 
 // Builds the client with orders routed the way a strategy submit without an explicit client ID
 // reaches the engine, which claims the routed client in the cache
-async fn nonce_recovery_client(
+async fn unacked_client(
     state: TestServerState,
     orders: &[OrderAny],
     register_context: bool,
@@ -9549,7 +9549,7 @@ fn routed_query_order_cmd(order: &OrderAny) -> QueryOrder {
     )
 }
 
-fn apply_nonce_query_events(
+fn apply_unacked_events(
     engine: &mut ExecutionEngine,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
 ) -> Vec<OrderEventAny> {
@@ -9569,7 +9569,7 @@ fn apply_nonce_query_events(
     events
 }
 
-async fn run_nonce_query(
+async fn run_unacked_query(
     client: &HyperliquidExecutionClient,
     order: &OrderAny,
     engine: &mut ExecutionEngine,
@@ -9581,10 +9581,10 @@ async fn run_nonce_query(
         Duration::from_secs(5),
     )
     .await;
-    apply_nonce_query_events(engine, rx)
+    apply_unacked_events(engine, rx)
 }
 
-fn assert_nonce_rejected(
+fn assert_unacked_rejected(
     cache: &Cache,
     events: &[OrderEventAny],
     coid: ClientOrderId,
@@ -9609,7 +9609,7 @@ fn assert_nonce_rejected(
     assert!(order.filled_qty().is_zero());
 }
 
-fn assert_nonce_unresolved(cache: &Cache, events: &[OrderEventAny], coid: ClientOrderId) {
+fn assert_unacked_unresolved(cache: &Cache, events: &[OrderEventAny], coid: ClientOrderId) {
     assert!(
         events
             .iter()
@@ -9632,7 +9632,7 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
     #[case] capped: bool,
 ) {
     let submitted_ms = realtime_ms() - 50 * HOUR_MS;
-    let mut venue = nonce_recovery_venue(submitted_ms);
+    let mut venue = unacked_venue(submitted_ms);
 
     if capped {
         // Other instruments fill the recent rows; the oldest rows predate the submit
@@ -9645,11 +9645,11 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
         venue.fills.splice(0..0, vec![fill; 1_998]);
     }
     let state = TestServerState::default();
-    install_nonce_recovery_venue(&state, &venue).await;
-    let order = nonce_recovery_order(kind, submitted_ms);
-    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    install_unacked_venue(&state, &venue).await;
+    let order = unacked_order(kind, submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
     let coid = order.client_order_id();
-    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
         state.clone(),
         &[order.clone(), anchor],
         register_context,
@@ -9658,9 +9658,9 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
     .await;
     state.info_requests.lock().await.clear();
 
-    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_nonce_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
+    assert_unacked_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
     let requests = state.info_requests.lock().await.clone();
     let kinds: Vec<_> = requests
         .iter()
@@ -9685,7 +9685,7 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
     );
 
     // The engine closed the order, so later queries leave it untouched
-    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
     assert!(events.is_empty(), "events: {events:?}");
     assert_eq!(
         cache.borrow().order(&coid).unwrap().status(),
@@ -9736,9 +9736,9 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         } else {
             50 * HOUR_MS
         };
-    let mut venue = nonce_recovery_venue(submitted_ms);
-    let target_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-CLOSE")).to_hex();
-    let mut clearinghouse = nonce_clearinghouse(Some(venue.now_ms), None);
+    let mut venue = unacked_venue(submitted_ms);
+    let target_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-CLOSE")).to_hex();
+    let mut clearinghouse = unacked_clearinghouse(Some(venue.now_ms), None);
     let mut open_orders = json!([]);
     let mut order_status = None;
     let state = TestServerState::default();
@@ -9746,16 +9746,16 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         "gtc" | "not_reduce_only" | "contingent" => scenario,
         _ => "market",
     };
-    let mut anchor = Some(nonce_anchor_order(submitted_ms - 2 * HOUR_MS));
+    let mut anchor = Some(unacked_anchor_order(submitted_ms - 2 * HOUR_MS));
     let mut client_id = *HYPERLIQUID_CLIENT_ID;
 
     match scenario {
-        "venue_time_missing" => clearinghouse = nonce_clearinghouse(None, None),
+        "venue_time_missing" => clearinghouse = unacked_clearinghouse(None, None),
         "venue_time_before_expiry" => {
-            clearinghouse = nonce_clearinghouse(Some(submitted_ms + 48 * HOUR_MS), None);
+            clearinghouse = unacked_clearinghouse(Some(submitted_ms + 48 * HOUR_MS), None);
         }
         "local_clock_skew" => {
-            clearinghouse = nonce_clearinghouse(Some(venue.now_ms + 2 * HOUR_MS), None);
+            clearinghouse = unacked_clearinghouse(Some(venue.now_ms + 2 * HOUR_MS), None);
         }
         "open_orders_unrecognized" => open_orders = json!([{"coin": "BTC"}]),
         "open_search_failed" => {
@@ -9765,7 +9765,7 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         }
         "order_status_unrecognized" => order_status = Some(json!({"status": "pending"})),
         "history_contains_order" => {
-            venue.history.push(nonce_history_row(
+            venue.history.push(unacked_history_row(
                 800_004,
                 Some(&target_cloid),
                 "A",
@@ -9778,7 +9778,7 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         "fill_without_order" => {
             venue
                 .fills
-                .push(nonce_fill_row(800_005, None, "A", submitted_ms + 5));
+                .push(unacked_fill_row(800_005, None, "A", submitted_ms + 5));
         }
         "fill_order_without_cloid" => {
             venue.history[0]["order"]["cloid"] = Value::Null;
@@ -9793,12 +9793,15 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
             venue.history.push(row);
         }
         "history_cloid_unrecognized" => {
-            venue
-                .history
-                .push(nonce_history_row(800_006, Some("0xzz"), "A", submitted_ms));
+            venue.history.push(unacked_history_row(
+                800_006,
+                Some("0xzz"),
+                "A",
+                submitted_ms,
+            ));
         }
         "history_capped" => {
-            let recent = nonce_history_row(800_007, None, "B", submitted_ms + 1_000);
+            let recent = unacked_history_row(800_007, None, "B", submitted_ms + 1_000);
             let mut rows = venue.history.clone();
             rows.resize(2_000, recent);
             for row in &mut rows {
@@ -9810,7 +9813,7 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
             venue.history = rows;
         }
         "fills_capped" => {
-            let mut row = nonce_fill_row(800_008, None, "B", submitted_ms + 1_000);
+            let mut row = unacked_fill_row(800_008, None, "B", submitted_ms + 1_000);
             row["coin"] = json!("ETH");
             venue.fills.resize(2_000, row);
             venue.fills[1]["time"] = json!(submitted_ms - 1);
@@ -9847,20 +9850,20 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         _ => {}
     }
 
-    install_nonce_recovery_venue(&state, &venue).await;
+    install_unacked_venue(&state, &venue).await;
     *state.perp_clearinghouse_response.lock().await = Some(clearinghouse);
     *state.frontend_open_orders_response.lock().await = Some(open_orders);
     *state.order_status_response.lock().await = order_status;
 
-    let order = nonce_recovery_order(kind, submitted_ms);
+    let order = unacked_order(kind, submitted_ms);
     let coid = order.client_order_id();
     let orders: Vec<_> = std::iter::once(order.clone()).chain(anchor).collect();
     let (mut client, mut rx, cache, mut engine) =
-        nonce_recovery_client(state.clone(), &orders, true, client_id).await;
+        unacked_client(state.clone(), &orders, true, client_id).await;
 
-    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_nonce_unresolved(&cache.borrow(), &events, coid);
+    assert_unacked_unresolved(&cache.borrow(), &events, coid);
     assert_eq!(state.exchange_request_count.lock().await.clone(), 0);
     client.disconnect().await.unwrap();
 }
@@ -9871,19 +9874,19 @@ async fn install_stuck_exit_venue(
     state: &TestServerState,
     submitted_ms: u64,
     venue_ms: u64,
-) -> NonceRecoveryVenue {
-    let mut venue = nonce_recovery_venue(submitted_ms);
+) -> UnackedVenue {
+    let mut venue = unacked_venue(submitted_ms);
     venue.history.remove(0);
     venue.fills.remove(0);
-    install_nonce_recovery_venue(state, &venue).await;
+    install_unacked_venue(state, &venue).await;
 
-    let stop_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-NONCE-STOP")).to_hex();
+    let stop_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-STOP")).to_hex();
     let mut stop = historical_order("BTC", 800_003)["order"].clone();
     stop["tif"] = json!("Gtc");
     stop["cloid"] = json!(stop_cloid);
     *state.frontend_open_orders_response.lock().await = Some(json!([stop]));
     *state.perp_clearinghouse_response.lock().await =
-        Some(nonce_clearinghouse(Some(venue_ms), Some("0.001")));
+        Some(unacked_clearinghouse(Some(venue_ms), Some("0.001")));
     venue
 }
 
@@ -9903,10 +9906,10 @@ async fn test_query_order_rejects_unacked_exit_with_position_and_stop_open(
     let submitted_ms = realtime_ms() - age_ms;
     let state = TestServerState::default();
     install_stuck_exit_venue(&state, submitted_ms, realtime_ms()).await;
-    let order = nonce_recovery_order("spawned", submitted_ms);
-    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let order = unacked_order("spawned", submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
     let coid = order.client_order_id();
-    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
         state.clone(),
         &[order.clone(), anchor],
         true,
@@ -9920,9 +9923,9 @@ async fn test_query_order_rejects_unacked_exit_with_position_and_stop_open(
             .record_submit_expiry(coid, submitted_ms + SUBMIT_EXPIRY_MS);
     }
 
-    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_nonce_rejected(&cache.borrow(), &events, coid, reason);
+    assert_unacked_rejected(&cache.borrow(), &events, coid, reason);
     assert_eq!(state.exchange_request_count.lock().await.clone(), 0);
     client.disconnect().await.unwrap();
 }
@@ -9949,14 +9952,14 @@ async fn test_query_order_keeps_unacked_exit_until_signed_expiry_is_proven(#[cas
     };
     let state = TestServerState::default();
     let mut venue = install_stuck_exit_venue(&state, submitted_ms, venue_ms).await;
-    let order = nonce_recovery_order("market", submitted_ms);
+    let order = unacked_order("market", submitted_ms);
     let coid = order.client_order_id();
 
     match scenario {
         "history_contains_order" => {
             // Accepted just before the expiry, after which its answer was lost
             let cloid = Cloid::from_client_order_id(coid).to_hex();
-            venue.history.push(nonce_history_row(
+            venue.history.push(unacked_history_row(
                 800_004,
                 Some(&cloid),
                 "A",
@@ -9967,14 +9970,14 @@ async fn test_query_order_keeps_unacked_exit_until_signed_expiry_is_proven(#[cas
         "fill_without_order" => {
             venue
                 .fills
-                .push(nonce_fill_row(800_005, None, "A", submitted_ms + 5));
+                .push(unacked_fill_row(800_005, None, "A", submitted_ms + 5));
             *state.user_fills_response.lock().await = Some(json!(venue.fills));
         }
         _ => {}
     }
 
-    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
-    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
         state.clone(),
         &[order.clone(), anchor],
         true,
@@ -9988,9 +9991,9 @@ async fn test_query_order_keeps_unacked_exit_until_signed_expiry_is_proven(#[cas
             .record_submit_expiry(coid, submitted_ms + SUBMIT_EXPIRY_MS);
     }
 
-    let events = run_nonce_query(&client, &order, &mut engine, &mut rx).await;
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_nonce_unresolved(&cache.borrow(), &events, coid);
+    assert_unacked_unresolved(&cache.borrow(), &events, coid);
     client.disconnect().await.unwrap();
 }
 
@@ -10014,7 +10017,7 @@ async fn test_submit_order_signs_expiry_into_reduce_only_ioc(
     add_test_perp_instrument_to_cache(&cache);
     client.connect().await.unwrap();
 
-    let submitted = nonce_recovery_order(kind, realtime_ms());
+    let submitted = unacked_order(kind, realtime_ms());
     let OrderEventAny::Initialized(init) = submitted.events()[0].clone() else {
         panic!("order must start with its initialization");
     };
@@ -10061,13 +10064,13 @@ async fn test_submit_order_signs_expiry_into_reduce_only_ioc(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
     let submitted_ms = realtime_ms() - 50 * HOUR_MS;
-    let venue = nonce_recovery_venue(submitted_ms);
+    let venue = unacked_venue(submitted_ms);
     let state = TestServerState::default();
-    install_nonce_recovery_venue(&state, &venue).await;
-    let order = nonce_recovery_order("market", submitted_ms);
-    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    install_unacked_venue(&state, &venue).await;
+    let order = unacked_order("market", submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
     let coid = order.client_order_id();
-    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
         state.clone(),
         &[order.clone(), anchor],
         true,
@@ -10084,9 +10087,9 @@ async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
         Duration::from_secs(5),
     )
     .await;
-    let events = apply_nonce_query_events(&mut engine, &mut rx);
+    let events = apply_unacked_events(&mut engine, &mut rx);
 
-    assert_nonce_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
+    assert_unacked_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
     let requests = state.info_requests.lock().await;
     assert_eq!(
         requests
@@ -10103,13 +10106,13 @@ async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_query_order_unacked_ioc_acceptance_during_verification_is_not_rejected() {
     let submitted_ms = realtime_ms() - 50 * HOUR_MS;
-    let venue = nonce_recovery_venue(submitted_ms);
+    let venue = unacked_venue(submitted_ms);
     let state = TestServerState::default();
-    install_nonce_recovery_venue(&state, &venue).await;
-    let order = nonce_recovery_order("limit", submitted_ms);
-    let anchor = nonce_anchor_order(submitted_ms - 2 * HOUR_MS);
+    install_unacked_venue(&state, &venue).await;
+    let order = unacked_order("limit", submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
     let coid = order.client_order_id();
-    let (mut client, mut rx, cache, mut engine) = nonce_recovery_client(
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
         state.clone(),
         &[order.clone(), anchor],
         true,
@@ -10149,7 +10152,7 @@ async fn test_query_order_unacked_ioc_acceptance_during_verification_is_not_reje
         Duration::from_secs(5),
     )
     .await;
-    let events = apply_nonce_query_events(&mut engine, &mut rx);
+    let events = apply_unacked_events(&mut engine, &mut rx);
 
     assert!(
         events
