@@ -2083,7 +2083,7 @@ impl HyperliquidHttpClient {
         self.inner.info_clearinghouse_state(user).await
     }
 
-    async fn info_clearinghouse_state_for_dex(
+    pub(crate) async fn info_clearinghouse_state_for_dex(
         &self,
         user: &str,
         dex: Option<&str>,
@@ -3002,7 +3002,7 @@ impl HyperliquidHttpClient {
     /// Request a single order status report by client order ID.
     ///
     /// Searches `info_frontend_open_orders` for an order whose cloid matches the
-    /// cached CLOID or the generated CLOID. Only finds open orders.
+    /// cached CLOID or the generated CLOID. Only finds open orders on the default dex.
     ///
     /// # Errors
     ///
@@ -3013,6 +3013,17 @@ impl HyperliquidHttpClient {
         &self,
         user: &str,
         client_order_id: &ClientOrderId,
+    ) -> Result<Option<OrderStatusReport>> {
+        self.request_open_order_status_report_for_dex(user, client_order_id, None)
+            .await
+    }
+
+    // The venue lists the open orders of each perp dex apart
+    pub(crate) async fn request_open_order_status_report_for_dex(
+        &self,
+        user: &str,
+        client_order_id: &ClientOrderId,
+        dex: Option<&str>,
     ) -> Result<Option<OrderStatusReport>> {
         let account_id = self
             .account_id
@@ -3026,7 +3037,7 @@ impl HyperliquidHttpClient {
         let cloid = Cloid::from_client_order_id(*client_order_id);
         let cloid_hex = cloid.to_hex();
 
-        let response = self.info_frontend_open_orders(user).await?;
+        let response = self.info_frontend_open_orders_for_dex(user, dex).await?;
 
         let orders: Vec<WsBasicOrderData> = serde_json::from_value(response).map_err(|e| {
             Error::bad_request(format!("Failed to parse open orders response: {e}"))
@@ -4450,7 +4461,7 @@ fn perp_dex_from_activity_coin(coin: &str) -> Option<Ustr> {
     (!dex.is_empty()).then(|| Ustr::from(dex))
 }
 
-fn perp_dex_from_symbol(symbol: &str) -> Option<Ustr> {
+pub(crate) fn perp_dex_from_symbol(symbol: &str) -> Option<Ustr> {
     symbol
         .strip_suffix("-PERP")?
         .split_once(':')

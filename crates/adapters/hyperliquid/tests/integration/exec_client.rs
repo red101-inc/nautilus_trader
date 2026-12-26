@@ -91,13 +91,14 @@ use nautilus_model::{
         OrderSubmitted, OrderUpdated,
     },
     identifiers::{
-        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, StrategyId,
-        Symbol, TradeId, TraderId, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, PositionId,
+        StrategyId, Symbol, TradeId, TraderId, VenueOrderId,
     },
     instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
     orders::{
         LimitOrder, MarketOrder, Order, OrderAny, OrderList, OrderTestBuilder, StopMarketOrder,
     },
+    position::Position,
     reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
@@ -2960,6 +2961,7 @@ async fn test_reconnect_replayed_parent_fill_submits_staged_bracket_children() {
     // take-profit and stop-loss that protect the new position.
     let state = TestServerState::default();
     let last_action = state.last_exchange_action.clone();
+    let last_expires_after = state.last_exchange_expires_after.clone();
     let user_fills = state.user_fills_response.clone();
     let addr = start_mock_server(state).await;
     let registry = SocketReconnectRegistry::default();
@@ -3016,6 +3018,7 @@ async fn test_reconnect_replayed_parent_fill_submits_staged_bracket_children() {
             Cloid::from_client_order_id(cid_sl).to_hex(),
         ],
     );
+    assert!(last_expires_after.lock().await.is_some());
 
     client.disconnect().await.unwrap();
 }
@@ -6177,6 +6180,47 @@ async fn test_generate_order_status_report_returns_open_order_by_cloid(
     client.disconnect().await.unwrap();
 }
 
+// The venue lists the open orders of each perp dex apart
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_order_status_report_searches_dex_of_instrument(
+    #[values(false, true)] worker: bool,
+) {
+    let coid = ClientOrderId::new("O-20240101-000001");
+    let mut resting = frontend_order("xyz:ONE", 111_111);
+    resting["cloid"] = json!(Cloid::from_client_order_id(coid).to_hex());
+
+    let state = TestServerState::default();
+    *state.all_perp_metas_response.lock().await =
+        Some(perp_metas([builder_perp_meta("xyz", &["ONE"])]));
+    state
+        .frontend_open_orders_dex_responses
+        .lock()
+        .await
+        .insert("xyz".to_string(), json!([resting]));
+    let addr = start_mock_server(state).await;
+
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let mut cmd = make_status_report_cmd(Some(coid), None);
+    cmd.instrument_id = Some(InstrumentId::from(HIP3_TEST_INSTRUMENT));
+    let report = generate_order_report(&client, &cmd, worker)
+        .await
+        .unwrap()
+        .expect("lookup should find the open order on its dex");
+
+    assert_eq!(
+        report.instrument_id,
+        InstrumentId::from(HIP3_TEST_INSTRUMENT)
+    );
+    assert_eq!(report.client_order_id, Some(coid));
+    assert_eq!(report.venue_order_id, VenueOrderId::from("111111"));
+
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_order_status_report_terminal_oid_fallback_returns_report(
@@ -9264,7 +9308,8 @@ async fn test_query_order_unknown_returns_silently() {
 const UNACKED_ANCHOR_OID: u64 = 800_001;
 const UNACKED_RETRY_OID: u64 = 800_002;
 const HOUR_MS: u64 = 3_600_000;
-const NONCE_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_NONCE_EXPIRY";
+const HIP3_TEST_INSTRUMENT: &str = "xyz:ONE-USD-PERP.HYPERLIQUID";
+const SPOT_TEST_INSTRUMENT: &str = "BTC-USDC-SPOT.HYPERLIQUID";
 const SUBMIT_EXPIRY_REASON: &str = "NOT_FOUND_AT_VENUE_AFTER_SUBMIT_EXPIRY";
 const SUBMIT_EXPIRY_MS: u64 = 10_000;
 const SUBMIT_EXPIRY_MARGIN_MS: u64 = 30_000;
@@ -9294,9 +9339,14 @@ fn unacked_submitted(init: OrderInitialized, submitted_ms: u64) -> OrderAny {
     order
 }
 
-// A reduce-only IOC whose submit outcome never arrived
+// An order whose submit outcome never arrived
 fn unacked_order(kind: &str, submitted_ms: u64) -> OrderAny {
+    unacked_order_on(HYPERLIQUID_TEST_INSTRUMENT, kind, submitted_ms)
+}
+
+fn unacked_order_on(instrument_id: &str, kind: &str, submitted_ms: u64) -> OrderAny {
     let mut init = OrderInitialized::from(&make_limit_order("O-UNACKED-CLOSE"));
+    init.instrument_id = InstrumentId::from(instrument_id);
     init.order_side = OrderSide::Sell;
     init.quantity = Quantity::from("0.00100");
     init.time_in_force = TimeInForce::Ioc;
@@ -9316,8 +9366,33 @@ fn unacked_order(kind: &str, submitted_ms: u64) -> OrderAny {
             init.exec_spawn_id = Some(ClientOrderId::from("O-UNACKED-CLOSE"));
         }
         "limit" => {}
-        "gtc" => init.time_in_force = TimeInForce::Gtc,
-        "not_reduce_only" => init.reduce_only = false,
+        "stop" => {
+            init.order_type = OrderType::StopMarket;
+            init.time_in_force = TimeInForce::Gtc;
+            init.price = None;
+            init.trigger_price = Some(Price::from("85000.00"));
+            init.trigger_type = Some(TriggerType::MarkPrice);
+        }
+        "entry_ioc" => init.reduce_only = false,
+        "entry_gtc" => {
+            init.time_in_force = TimeInForce::Gtc;
+            init.reduce_only = false;
+        }
+        "entry_post_only" => {
+            init.time_in_force = TimeInForce::Gtc;
+            init.post_only = true;
+            init.reduce_only = false;
+        }
+        "entry_quote_quantity" => {
+            init.quantity = Quantity::from("100");
+            init.quote_quantity = true;
+            init.reduce_only = false;
+        }
+        "entry_listed" => {
+            init.time_in_force = TimeInForce::Gtc;
+            init.reduce_only = false;
+            init.order_list_id = Some(OrderListId::from("OL-UNACKED"));
+        }
         "contingent" => {
             init.contingency_type = Some(ContingencyType::Oco);
             init.linked_order_ids = Some(vec![ClientOrderId::from("O-UNACKED-SIBLING")]);
@@ -9328,50 +9403,24 @@ fn unacked_order(kind: &str, submitted_ms: u64) -> OrderAny {
     unacked_submitted(init, submitted_ms)
 }
 
-// The filled order that opened the position, known locally before the close was submitted
-fn unacked_anchor_order(filled_ms: u64) -> OrderAny {
+// An earlier order the venue accepted, which never filled
+fn unacked_anchor_order(accepted_ms: u64) -> OrderAny {
     let mut init = OrderInitialized::from(&make_limit_order("O-UNACKED-OPEN"));
     init.quantity = Quantity::from("0.00100");
     init.price = Some(Price::from("90000.00"));
-    let mut order = unacked_submitted(init, filled_ms - 1_000);
-    let account_id = AccountId::from("HYPERLIQUID-001");
-    let venue_order_id = VenueOrderId::from(UNACKED_ANCHOR_OID.to_string().as_str());
+    let mut order = unacked_submitted(init, accepted_ms - 500);
     order
         .apply(OrderEventAny::Accepted(OrderAccepted::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
-            venue_order_id,
-            account_id,
+            VenueOrderId::from(UNACKED_ANCHOR_OID.to_string().as_str()),
+            AccountId::from("HYPERLIQUID-001"),
             UUID4::new(),
-            ms_to_nanos(filled_ms - 500),
-            ms_to_nanos(filled_ms - 500),
+            ms_to_nanos(accepted_ms),
+            ms_to_nanos(accepted_ms),
             false,
-        )))
-        .unwrap();
-    order
-        .apply(OrderEventAny::Filled(OrderFilled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            venue_order_id,
-            account_id,
-            TradeId::new("unacked-anchor-1"),
-            OrderSide::Buy,
-            OrderType::Limit,
-            Quantity::from("0.00100"),
-            Price::from("90000.00"),
-            Currency::USD(),
-            LiquiditySide::Taker,
-            UUID4::new(),
-            ms_to_nanos(filled_ms),
-            ms_to_nanos(filled_ms),
-            false,
-            None,
-            Some(Money::from("0.01 USDC")),
-            None,
         )))
         .unwrap();
     order
@@ -9397,13 +9446,13 @@ fn unacked_fill_row(oid: u64, cloid: Option<&str>, side: &str, ts_ms: u64) -> Va
     fill
 }
 
-fn unacked_clearinghouse(time_ms: Option<u64>, szi: Option<&str>) -> Value {
-    let positions: Vec<Value> = szi
-        .map(|szi| {
+fn unacked_clearinghouse(time_ms: Option<u64>, position: Option<(&str, &str)>) -> Value {
+    let positions: Vec<Value> = position
+        .map(|(coin, szi)| {
             json!({
                 "type": "oneWay",
                 "position": {
-                    "coin": "BTC",
+                    "coin": coin,
                     "cumFunding": {"allTime": "0", "sinceChange": "0", "sinceOpen": "0"},
                     "entryPx": "90000.0",
                     "leverage": {"type": "cross", "value": 5},
@@ -9451,8 +9500,8 @@ struct UnackedVenue {
     fills: Vec<Value>,
 }
 
-// Venue state after the strategy closed the position with another order following an
-// unacknowledged reduce-only IOC
+// Venue state after another order filled on the instrument following the unacknowledged submit,
+// with the earlier accepted order in the order history alone
 fn unacked_venue(submitted_ms: u64) -> UnackedVenue {
     let anchor_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-OPEN")).to_hex();
     let close_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-RETRY")).to_hex();
@@ -9465,20 +9514,30 @@ fn unacked_venue(submitted_ms: u64) -> UnackedVenue {
             unacked_history_row(UNACKED_RETRY_OID, Some(&close_cloid), "A", closed_ms),
             unacked_history_row(UNACKED_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms),
         ],
-        fills: vec![
-            unacked_fill_row(UNACKED_RETRY_OID, Some(&close_cloid), "A", closed_ms + 1),
-            unacked_fill_row(UNACKED_ANCHOR_OID, Some(&anchor_cloid), "B", opened_ms + 1),
-        ],
+        fills: vec![unacked_fill_row(
+            UNACKED_RETRY_OID,
+            Some(&close_cloid),
+            "A",
+            closed_ms + 1,
+        )],
         anchor_cloid,
         close_cloid,
     }
 }
 
+async fn install_unacked_clearinghouse(state: &TestServerState, clearinghouse: Value) {
+    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse.clone());
+    state
+        .perp_clearinghouse_dex_responses
+        .lock()
+        .await
+        .insert("xyz".to_string(), clearinghouse);
+}
+
 async fn install_unacked_venue(state: &TestServerState, venue: &UnackedVenue) {
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.order_status_response.lock().await = None;
-    *state.perp_clearinghouse_response.lock().await =
-        Some(unacked_clearinghouse(Some(venue.now_ms), None));
+    install_unacked_clearinghouse(state, unacked_clearinghouse(Some(venue.now_ms), None)).await;
     *state.historical_orders_response.lock().await = Some(json!(venue.history));
     *state.user_fills_response.lock().await = Some(json!(venue.fills));
 }
@@ -9496,10 +9555,13 @@ async fn unacked_client(
     Rc<RefCell<Cache>>,
     ExecutionEngine,
 ) {
+    *state.all_perp_metas_response.lock().await =
+        Some(perp_metas([builder_perp_meta("xyz", &["ONE"])]));
     let addr = start_mock_server(state).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     add_test_perp_instrument_to_cache(&cache);
+    add_perp_instrument_to_cache(&cache, HIP3_TEST_INSTRUMENT, "xyz:ONE");
     client.start().unwrap();
     client.connect().await.unwrap();
 
@@ -9584,12 +9646,7 @@ async fn run_unacked_query(
     apply_unacked_events(engine, rx)
 }
 
-fn assert_unacked_rejected(
-    cache: &Cache,
-    events: &[OrderEventAny],
-    coid: ClientOrderId,
-    reason: &str,
-) {
+fn assert_unacked_rejected(cache: &Cache, events: &[OrderEventAny], coid: ClientOrderId) {
     let rejections: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -9599,7 +9656,7 @@ fn assert_unacked_rejected(
         .collect();
     assert_eq!(rejections.len(), 1, "events: {events:?}");
     assert_eq!(rejections[0].client_order_id, coid);
-    assert_eq!(rejections[0].reason.as_str(), reason);
+    assert_eq!(rejections[0].reason.as_str(), SUBMIT_EXPIRY_REASON);
     assert!(rejections[0].reconciliation);
     assert!(!rejections[0].due_post_only);
 
@@ -9620,33 +9677,34 @@ fn assert_unacked_unresolved(cache: &Cache, events: &[OrderEventAny], coid: Clie
 }
 
 #[rstest]
-#[case::market("market", true, false)]
-#[case::limit("limit", true, false)]
-#[case::spawned_child("spawned", true, false)]
-#[case::restored_without_context("market", false, false)]
-#[case::capped_history_reaching_back("market", true, true)]
+#[case::market("market", true)]
+#[case::limit_ioc("limit", true)]
+#[case::spawned_child("spawned", true)]
+#[case::stop("stop", true)]
+#[case::entry_ioc("entry_ioc", true)]
+#[case::entry_gtc("entry_gtc", true)]
+#[case::entry_post_only("entry_post_only", true)]
+#[case::entry_quote_quantity("entry_quote_quantity", false)]
+#[case::entry_listed("entry_listed", true)]
+#[case::restored_close("market", false)]
+#[case::restored_entry("entry_gtc", false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
+async fn test_query_order_rejects_unacked_order_after_submit_expiry(
     #[case] kind: &str,
     #[case] register_context: bool,
-    #[case] capped: bool,
+    #[values(HYPERLIQUID_TEST_INSTRUMENT, HIP3_TEST_INSTRUMENT)] instrument_id: &str,
 ) {
-    let submitted_ms = realtime_ms() - 50 * HOUR_MS;
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
     let mut venue = unacked_venue(submitted_ms);
+    let dex = (instrument_id == HIP3_TEST_INSTRUMENT).then_some("xyz");
 
-    if capped {
-        // Other instruments fill the recent rows; the oldest rows predate the submit
-        let mut order = historical_order("ETH", 800_009);
-        order["statusTimestamp"] = json!(submitted_ms + 120_000);
-        order["order"]["timestamp"] = json!(submitted_ms + 120_000);
-        let mut fill = user_fill("ETH", 800_009);
-        fill["time"] = json!(submitted_ms + 120_000);
-        venue.history.splice(0..0, vec![order; 1_998]);
-        venue.fills.splice(0..0, vec![fill; 1_998]);
+    if dex.is_some() {
+        venue.history[0]["order"]["coin"] = json!("xyz:ONE");
+        venue.fills[0]["coin"] = json!("xyz:ONE");
     }
     let state = TestServerState::default();
     install_unacked_venue(&state, &venue).await;
-    let order = unacked_order(kind, submitted_ms);
+    let order = unacked_order_on(instrument_id, kind, submitted_ms);
     let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
     let coid = order.client_order_id();
     let (mut client, mut rx, cache, mut engine) = unacked_client(
@@ -9660,7 +9718,7 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
 
     let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_unacked_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
+    assert_unacked_rejected(&cache.borrow(), &events, coid);
     let requests = state.info_requests.lock().await.clone();
     let kinds: Vec<_> = requests
         .iter()
@@ -9678,7 +9736,11 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
     );
     let user = &requests[0]["user"];
     assert!(requests.iter().all(|request| &request["user"] == user));
-    assert!(requests.iter().all(|request| request.get("dex").is_none()));
+    let dexes: Vec<_> = requests
+        .iter()
+        .map(|request| request.get("dex").and_then(Value::as_str))
+        .collect();
+    assert_eq!(dexes, [dex, None, dex, None, None]);
     assert_eq!(
         requests[1]["oid"],
         json!(Cloid::from_client_order_id(coid).to_hex())
@@ -9697,7 +9759,42 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
 }
 
 #[rstest]
-#[case::nonce_window_open("nonce_window_open")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_rejects_unacked_order_when_capped_history_reaches_back() {
+    let submitted_ms = realtime_ms() - HOUR_MS;
+    let mut venue = unacked_venue(submitted_ms);
+
+    // Other instruments fill the recent rows; the oldest rows predate the submit
+    let mut order = historical_order("ETH", 800_009);
+    order["statusTimestamp"] = json!(submitted_ms + 120_000);
+    order["order"]["timestamp"] = json!(submitted_ms + 120_000);
+    let mut fill = user_fill("ETH", 800_009);
+    fill["time"] = json!(submitted_ms + 120_000);
+    venue.history.splice(0..0, vec![order; 1_998]);
+    venue.fills.splice(0..0, vec![fill; 1_998]);
+    venue.fills.push(user_fill("ETH", 800_010));
+
+    let state = TestServerState::default();
+    install_unacked_venue(&state, &venue).await;
+    let order = unacked_order("market", submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
+
+    assert_unacked_rejected(&cache.borrow(), &events, coid);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::local_time_within_margin("local_time_within_margin")]
 #[case::venue_time_missing("venue_time_missing")]
 #[case::venue_time_before_expiry("venue_time_before_expiry")]
 #[case::local_clock_skew("local_clock_skew")]
@@ -9717,24 +9814,23 @@ async fn test_query_order_rejects_unacked_reduce_only_ioc_after_nonce_expiry(
 #[case::fill_future_timestamp("fill_future_timestamp")]
 #[case::anchor_missing_from_history("anchor_missing_from_history")]
 #[case::anchor_cloid_mismatch("anchor_cloid_mismatch")]
-#[case::anchor_missing_from_fills("anchor_missing_from_fills")]
 #[case::anchor_after_submit("anchor_after_submit")]
 #[case::no_anchor_order("no_anchor_order")]
 #[case::history_request_failed("history_request_failed")]
 #[case::fills_request_failed("fills_request_failed")]
 #[case::other_client("other_client")]
-#[case::gtc("gtc")]
-#[case::not_reduce_only("not_reduce_only")]
 #[case::contingent("contingent")]
+#[case::spot("spot")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
+async fn test_query_order_keeps_unacked_order_without_complete_absence_evidence(
     #[case] scenario: &str,
 ) {
+    let deadline_ms = SUBMIT_EXPIRY_MS + SUBMIT_EXPIRY_MARGIN_MS;
     let submitted_ms = realtime_ms()
-        - if scenario == "nonce_window_open" {
-            47 * HOUR_MS
+        - if scenario == "local_time_within_margin" {
+            deadline_ms - 5_000
         } else {
-            50 * HOUR_MS
+            deadline_ms + 1_000
         };
     let mut venue = unacked_venue(submitted_ms);
     let target_cloid = Cloid::from_client_order_id(ClientOrderId::from("O-UNACKED-CLOSE")).to_hex();
@@ -9743,8 +9839,8 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
     let mut order_status = None;
     let state = TestServerState::default();
     let kind = match scenario {
-        "gtc" | "not_reduce_only" | "contingent" => scenario,
-        _ => "market",
+        "contingent" => scenario,
+        _ => "entry_gtc",
     };
     let mut anchor = Some(unacked_anchor_order(submitted_ms - 2 * HOUR_MS));
     let mut client_id = *HYPERLIQUID_CLIENT_ID;
@@ -9752,7 +9848,7 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
     match scenario {
         "venue_time_missing" => clearinghouse = unacked_clearinghouse(None, None),
         "venue_time_before_expiry" => {
-            clearinghouse = unacked_clearinghouse(Some(submitted_ms + 48 * HOUR_MS), None);
+            clearinghouse = unacked_clearinghouse(Some(submitted_ms + deadline_ms - 1), None);
         }
         "local_clock_skew" => {
             clearinghouse = unacked_clearinghouse(Some(venue.now_ms + 2 * HOUR_MS), None);
@@ -9816,7 +9912,6 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
             let mut row = unacked_fill_row(800_008, None, "B", submitted_ms + 1_000);
             row["coin"] = json!("ETH");
             venue.fills.resize(2_000, row);
-            venue.fills[1]["time"] = json!(submitted_ms - 1);
         }
         "history_future_timestamp" => {
             venue.history[0]["statusTimestamp"] = json!(venue.now_ms + 2 * HOUR_MS);
@@ -9829,15 +9924,10 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
         }
         "anchor_cloid_mismatch" => {
             venue.history[1]["order"]["cloid"] = json!(venue.close_cloid);
-            venue.fills[1]["cloid"] = json!(venue.close_cloid);
-        }
-        "anchor_missing_from_fills" => {
-            venue.fills.remove(1);
         }
         "anchor_after_submit" => {
             venue.history[1]["order"]["timestamp"] = json!(submitted_ms + 1);
             venue.history[1]["statusTimestamp"] = json!(submitted_ms + 2);
-            venue.fills[1]["time"] = json!(submitted_ms + 2);
         }
         "no_anchor_order" => anchor = None,
         "history_request_failed" => {
@@ -9851,15 +9941,21 @@ async fn test_query_order_keeps_unacked_ioc_without_complete_absence_evidence(
     }
 
     install_unacked_venue(&state, &venue).await;
-    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse);
+    install_unacked_clearinghouse(&state, clearinghouse).await;
     *state.frontend_open_orders_response.lock().await = Some(open_orders);
     *state.order_status_response.lock().await = order_status;
 
-    let order = unacked_order(kind, submitted_ms);
+    let instrument_id = if scenario == "spot" {
+        SPOT_TEST_INSTRUMENT
+    } else {
+        HYPERLIQUID_TEST_INSTRUMENT
+    };
+    let order = unacked_order_on(instrument_id, kind, submitted_ms);
     let coid = order.client_order_id();
     let orders: Vec<_> = std::iter::once(order.clone()).chain(anchor).collect();
     let (mut client, mut rx, cache, mut engine) =
         unacked_client(state.clone(), &orders, true, client_id).await;
+    add_spot_instrument_to_cache(&cache);
 
     let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
@@ -9885,25 +9981,18 @@ async fn install_stuck_exit_venue(
     stop["tif"] = json!("Gtc");
     stop["cloid"] = json!(stop_cloid);
     *state.frontend_open_orders_response.lock().await = Some(json!([stop]));
-    *state.perp_clearinghouse_response.lock().await =
-        Some(unacked_clearinghouse(Some(venue_ms), Some("0.001")));
+    install_unacked_clearinghouse(
+        state,
+        unacked_clearinghouse(Some(venue_ms), Some(("BTC", "0.001"))),
+    )
+    .await;
     venue
 }
 
 #[rstest]
-#[case::nonce_window_passed(50 * HOUR_MS, false, NONCE_EXPIRY_REASON)]
-#[case::signed_expiry_passed(
-    SUBMIT_EXPIRY_MS + SUBMIT_EXPIRY_MARGIN_MS + 1_000,
-    true,
-    SUBMIT_EXPIRY_REASON
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_order_rejects_unacked_exit_with_position_and_stop_open(
-    #[case] age_ms: u64,
-    #[case] signed_expiry: bool,
-    #[case] reason: &str,
-) {
-    let submitted_ms = realtime_ms() - age_ms;
+async fn test_query_order_rejects_unacked_exit_with_position_and_stop_open() {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
     let state = TestServerState::default();
     install_stuck_exit_venue(&state, submitted_ms, realtime_ms()).await;
     let order = unacked_order("spawned", submitted_ms);
@@ -9917,66 +10006,76 @@ async fn test_query_order_rejects_unacked_exit_with_position_and_stop_open(
     )
     .await;
 
-    if signed_expiry {
-        client
-            .ws_dispatch_state()
-            .record_submit_expiry(coid, submitted_ms + SUBMIT_EXPIRY_MS);
-    }
-
     let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_unacked_rejected(&cache.borrow(), &events, coid, reason);
+    assert_unacked_rejected(&cache.borrow(), &events, coid);
     assert_eq!(state.exchange_request_count.lock().await.clone(), 0);
     client.disconnect().await.unwrap();
 }
 
+fn add_long_position_to_cache(cache: &Rc<RefCell<Cache>>, instrument_id: &str, quantity: &str) {
+    let mut cache = cache.borrow_mut();
+    let instrument_id = InstrumentId::from(instrument_id);
+    let instrument = cache.instrument(&instrument_id).unwrap().clone();
+    let fill = OrderFilled::new(
+        TraderId::from("TESTER-001"),
+        StrategyId::from("S-001"),
+        instrument_id,
+        ClientOrderId::from("O-UNACKED-HELD"),
+        VenueOrderId::from("800003"),
+        AccountId::from("HYPERLIQUID-001"),
+        TradeId::new("unacked-held-1"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from(quantity),
+        Price::from("90000.00"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        Some(PositionId::from("P-UNACKED-HELD")),
+        None,
+        None,
+    );
+    cache
+        .add_position(&Position::new(&instrument, fill), OmsType::Netting)
+        .unwrap();
+}
+
+// A fill the histories do not show yet has already moved the position. Only an order that can add
+// to the position is held back by it.
 #[rstest]
-#[case::sent_without_expiry("sent_without_expiry")]
-#[case::local_time_within_margin("local_time_within_margin")]
-#[case::venue_state_within_margin("venue_state_within_margin")]
-#[case::history_contains_order("history_contains_order")]
-#[case::fill_without_order("fill_without_order")]
+#[case::held_on_both_sides("entry_gtc", Some("0.00200"), Some("0.002"), true)]
+#[case::unreported_fill_opened("entry_gtc", None, Some("-0.001"), false)]
+#[case::unreported_fill_reduced("entry_ioc", Some("0.00200"), Some("0.001"), false)]
+#[case::unreported_fill_closed("entry_ioc", Some("0.00100"), None, false)]
+#[case::reduce_only("market", Some("0.00100"), None, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_order_keeps_unacked_exit_until_signed_expiry_is_proven(#[case] scenario: &str) {
-    let deadline_ms = SUBMIT_EXPIRY_MS + SUBMIT_EXPIRY_MARGIN_MS;
-    let age_ms = if scenario == "local_time_within_margin" {
-        deadline_ms - 5_000
-    } else {
-        deadline_ms + 1_000
-    };
-    let submitted_ms = realtime_ms() - age_ms;
-    let venue_ms = if scenario == "venue_state_within_margin" {
-        submitted_ms + deadline_ms - 1
-    } else {
-        submitted_ms + deadline_ms
-    };
+async fn test_query_order_rejects_unacked_entry_only_at_matching_position(
+    #[case] kind: &str,
+    #[case] held: Option<&str>,
+    #[case] venue_position: Option<&str>,
+    #[case] rejected: bool,
+    #[values(HYPERLIQUID_TEST_INSTRUMENT, HIP3_TEST_INSTRUMENT)] instrument_id: &str,
+) {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
     let state = TestServerState::default();
-    let mut venue = install_stuck_exit_venue(&state, submitted_ms, venue_ms).await;
-    let order = unacked_order("market", submitted_ms);
-    let coid = order.client_order_id();
-
-    match scenario {
-        "history_contains_order" => {
-            // Accepted just before the expiry, after which its answer was lost
-            let cloid = Cloid::from_client_order_id(coid).to_hex();
-            venue.history.push(unacked_history_row(
-                800_004,
-                Some(&cloid),
-                "A",
-                submitted_ms + SUBMIT_EXPIRY_MS - 1,
-            ));
-            *state.historical_orders_response.lock().await = Some(json!(venue.history));
-        }
-        "fill_without_order" => {
-            venue
-                .fills
-                .push(unacked_fill_row(800_005, None, "A", submitted_ms + 5));
-            *state.user_fills_response.lock().await = Some(json!(venue.fills));
-        }
-        _ => {}
-    }
-
+    install_unacked_venue(&state, &unacked_venue(submitted_ms)).await;
+    let coin = if instrument_id == HIP3_TEST_INSTRUMENT {
+        "xyz:ONE"
+    } else {
+        "BTC"
+    };
+    install_unacked_clearinghouse(
+        &state,
+        unacked_clearinghouse(Some(realtime_ms()), venue_position.map(|szi| (coin, szi))),
+    )
+    .await;
+    let order = unacked_order_on(instrument_id, kind, submitted_ms);
     let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
     let (mut client, mut rx, cache, mut engine) = unacked_client(
         state.clone(),
         &[order.clone(), anchor],
@@ -9985,44 +10084,233 @@ async fn test_query_order_keeps_unacked_exit_until_signed_expiry_is_proven(#[cas
     )
     .await;
 
-    if scenario != "sent_without_expiry" {
-        client
-            .ws_dispatch_state()
-            .record_submit_expiry(coid, submitted_ms + SUBMIT_EXPIRY_MS);
+    if let Some(quantity) = held {
+        add_long_position_to_cache(&cache, instrument_id, quantity);
     }
 
     let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
 
-    assert_unacked_unresolved(&cache.borrow(), &events, coid);
+    if rejected {
+        assert_unacked_rejected(&cache.borrow(), &events, coid);
+    } else {
+        assert_unacked_unresolved(&cache.borrow(), &events, coid);
+    }
     client.disconnect().await.unwrap();
 }
 
+// An order reconciliation added to align the cached position with the venue
+fn position_reconciliation_order(created_ms: u64) -> OrderAny {
+    let mut init = OrderInitialized::from(&make_limit_order("O-UNACKED-RECONCILED"));
+    init.quantity = Quantity::from("0.00100");
+    init.reconciliation = true;
+    init.ts_event = ms_to_nanos(created_ms);
+    init.ts_init = ms_to_nanos(created_ms);
+    let mut order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::from("RECONCILED-1"),
+            AccountId::from("HYPERLIQUID-001"),
+            UUID4::new(),
+            ms_to_nanos(created_ms),
+            ms_to_nanos(created_ms),
+            true,
+        )))
+        .unwrap();
+    order
+}
+
+// Once reconciliation has copied the venue position, the copy may hold a fill of the order itself
 #[rstest]
-#[case::market("market", true)]
-#[case::limit("limit", true)]
-#[case::spawned_child("spawned", true)]
-#[case::gtc("gtc", false)]
-#[case::not_reduce_only("not_reduce_only", false)]
+#[case::entry_reconciled_since("entry_gtc", 1_000, false)]
+#[case::entry_reconciled_before("entry_gtc", -1_000, true)]
+#[case::reduce_only_reconciled_since("market", 1_000, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_submit_order_signs_expiry_into_reduce_only_ioc(
+async fn test_query_order_keeps_unacked_entry_when_position_reconciled_since_submit(
     #[case] kind: &str,
-    #[case] expires: bool,
+    #[case] reconciled_after_ms: i64,
+    #[case] rejected: bool,
+) {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
+    let state = TestServerState::default();
+    install_unacked_venue(&state, &unacked_venue(submitted_ms)).await;
+    install_unacked_clearinghouse(
+        &state,
+        unacked_clearinghouse(Some(realtime_ms()), Some(("BTC", "0.001"))),
+    )
+    .await;
+    let order = unacked_order(kind, submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let reconciled =
+        position_reconciliation_order(submitted_ms.saturating_add_signed(reconciled_after_ms));
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
+        state.clone(),
+        &[order.clone(), anchor, reconciled],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+    add_long_position_to_cache(&cache, HYPERLIQUID_TEST_INSTRUMENT, "0.00100");
+
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
+
+    if rejected {
+        assert_unacked_rejected(&cache.borrow(), &events, coid);
+    } else {
+        assert_unacked_unresolved(&cache.borrow(), &events, coid);
+    }
+    client.disconnect().await.unwrap();
+}
+
+// Accepted within its expiry with the answer lost: the venue's state applies, not a rejection
+#[rstest]
+#[case::native(HYPERLIQUID_TEST_INSTRUMENT, "BTC")]
+#[case::hip3(HIP3_TEST_INSTRUMENT, "xyz:ONE")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_applies_late_acceptance_of_unacked_entry(
+    #[case] instrument_id: &str,
+    #[case] coin: &str,
+) {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
+    let state = TestServerState::default();
+    install_unacked_venue(&state, &unacked_venue(submitted_ms)).await;
+    let order = unacked_order_on(instrument_id, "entry_gtc", submitted_ms);
+    let anchor = unacked_anchor_order(submitted_ms - 2 * HOUR_MS);
+    let coid = order.client_order_id();
+    let mut resting = frontend_order(coin, 800_004);
+    resting["side"] = json!("A");
+    resting["limitPx"] = json!("85000.0");
+    resting["sz"] = json!("0.00100");
+    resting["origSz"] = json!("0.00100");
+    resting["timestamp"] = json!(submitted_ms + SUBMIT_EXPIRY_MS - 1);
+    resting["cloid"] = json!(Cloid::from_client_order_id(coid).to_hex());
+
+    // The venue lists the open orders of each dex apart
+    if let Some((dex, _)) = coin.split_once(':') {
+        state
+            .frontend_open_orders_dex_responses
+            .lock()
+            .await
+            .insert(dex.to_string(), json!([resting]));
+    } else {
+        *state.frontend_open_orders_response.lock().await = Some(json!([resting]));
+    }
+    let (mut client, mut rx, cache, mut engine) = unacked_client(
+        state.clone(),
+        &[order.clone(), anchor],
+        true,
+        *HYPERLIQUID_CLIENT_ID,
+    )
+    .await;
+
+    let events = run_unacked_query(&client, &order, &mut engine, &mut rx).await;
+
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, OrderEventAny::Rejected(_))),
+        "events: {events:?}"
+    );
+    let order = cache.borrow().order(&coid).unwrap().clone();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("800004")));
+    client.disconnect().await.unwrap();
+}
+
+// A batch has one answer, so losing it leaves every order of the list unacknowledged at once
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_rejects_every_order_of_unacked_list() {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
+    let state = TestServerState::default();
+    install_unacked_venue(&state, &unacked_venue(submitted_ms)).await;
+    let orders: Vec<_> = (0..3)
+        .map(|index| {
+            let listed = unacked_order("entry_listed", submitted_ms);
+            let mut init = listed.init_event().clone();
+            init.client_order_id = ClientOrderId::from(format!("O-UNACKED-LIST-{index}").as_str());
+            unacked_submitted(init, submitted_ms)
+        })
+        .collect();
+    let mut cached = orders.clone();
+    cached.push(unacked_anchor_order(submitted_ms - 2 * HOUR_MS));
+    let (mut client, mut rx, cache, mut engine) =
+        unacked_client(state.clone(), &cached, true, *HYPERLIQUID_CLIENT_ID).await;
+
+    for order in &orders {
+        client.query_order(routed_query_order_cmd(order)).unwrap();
+    }
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let events = apply_unacked_events(&mut engine, &mut rx);
+
+    assert_eq!(events.len(), orders.len(), "events: {events:?}");
+    for order in &orders {
+        let coid = order.client_order_id();
+        let own: Vec<_> = events
+            .iter()
+            .filter(|event| event.client_order_id() == coid)
+            .cloned()
+            .collect();
+        assert_unacked_rejected(&cache.borrow(), &own, coid);
+    }
+    client.disconnect().await.unwrap();
+}
+
+// The `expiresAfter` of the last action, and when each order was reported submitted
+async fn signed_expiry_and_submit_times(
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> (Option<u64>, Vec<u64>) {
+    let submitted = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) => {
+                Some(submitted.ts_event.as_u64() / 1_000_000)
+            }
+            _ => None,
+        })
+        .collect();
+    (*state.last_exchange_expires_after.lock().await, submitted)
+}
+
+#[rstest]
+#[case::market("market")]
+#[case::limit_ioc("limit")]
+#[case::spawned_child("spawned")]
+#[case::stop("stop")]
+#[case::entry_ioc("entry_ioc")]
+#[case::entry_gtc("entry_gtc")]
+#[case::entry_post_only("entry_post_only")]
+#[case::entry_quote_quantity("entry_quote_quantity")]
+#[case::contingent("contingent")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_submit_order_signs_expiry_no_later_than_submit_time_allows(
+    #[case] kind: &str,
+    #[values(HYPERLIQUID_TEST_INSTRUMENT, HIP3_TEST_INSTRUMENT)] instrument_id: &str,
 ) {
     let state = TestServerState::default();
+    *state.all_perp_metas_response.lock().await =
+        Some(perp_metas([builder_perp_meta("xyz", &["ONE"])]));
     // The venue's answer is lost, so the order stays unacknowledged
     state.fail_next_exchange.store(true, Ordering::Relaxed);
     let addr = start_mock_server(state.clone()).await;
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     add_test_perp_instrument_to_cache(&cache);
+    add_perp_instrument_to_cache(&cache, HIP3_TEST_INSTRUMENT, "xyz:ONE");
+    client.start().unwrap();
     client.connect().await.unwrap();
 
-    let submitted = unacked_order(kind, realtime_ms());
-    let OrderEventAny::Initialized(init) = submitted.events()[0].clone() else {
-        panic!("order must start with its initialization");
-    };
-    let order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
-    let coid = order.client_order_id();
+    let submitted = unacked_order_on(instrument_id, kind, realtime_ms());
+    let init = OrderEventAny::Initialized(submitted.init_event().clone());
+    let order = OrderAny::from_events(vec![init]).unwrap();
     {
         let mut cache = cache.borrow_mut();
         cache.add_order(order.clone(), None, None, false).unwrap();
@@ -10048,22 +10336,86 @@ async fn test_submit_order_signs_expiry_into_reduce_only_ioc(
     .await;
 
     assert_eq!(state.exchange_request_count.lock().await.clone(), 1);
-    let sent = *state.last_exchange_expires_after.lock().await;
-    assert_eq!(client.ws_dispatch_state().submit_expiry(&coid), sent);
-
-    if expires {
-        let window = before_ms + SUBMIT_EXPIRY_MS..=realtime_ms() + SUBMIT_EXPIRY_MS;
-        assert!(sent.is_some_and(|sent| window.contains(&sent)), "{sent:?}");
-    } else {
-        assert_eq!(sent, None);
-    }
+    let (sent, submitted_ms) = signed_expiry_and_submit_times(&state, &mut rx).await;
+    assert_eq!(submitted_ms.len(), 1);
+    let window = before_ms + SUBMIT_EXPIRY_MS..=submitted_ms[0] + SUBMIT_EXPIRY_MS;
+    assert!(
+        sent.is_some_and(|sent| window.contains(&sent)),
+        "{sent:?} outside {window:?}"
+    );
     client.disconnect().await.unwrap();
 }
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
-    let submitted_ms = realtime_ms() - 50 * HOUR_MS;
+async fn test_submit_order_list_signs_expiry_no_later_than_first_submit_time_allows() {
+    let state = TestServerState::default();
+    state.fail_next_exchange.store(true, Ordering::Relaxed);
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let orders = [
+        make_limit_order("O-UNACKED-LIST-0"),
+        make_limit_order("O-UNACKED-LIST-1"),
+    ];
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+    let order_list = OrderList::new(
+        OrderListId::from("OL-UNACKED"),
+        orders[0].instrument_id(),
+        orders[0].strategy_id(),
+        orders.iter().map(Order::client_order_id).collect(),
+        UnixNanos::default(),
+    );
+    let cmd = SubmitOrderList::new(
+        orders[0].trader_id(),
+        Some(*HYPERLIQUID_CLIENT_ID),
+        orders[0].strategy_id(),
+        order_list,
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None, // correlation_id
+    );
+
+    let before_ms = realtime_ms();
+    client.submit_order_list(cmd).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(state.exchange_request_count.lock().await.clone(), 1);
+    let (sent, submitted_ms) = signed_expiry_and_submit_times(&state, &mut rx).await;
+    assert_eq!(submitted_ms.len(), 2);
+    let window = before_ms + SUBMIT_EXPIRY_MS..=submitted_ms[0] + SUBMIT_EXPIRY_MS;
+    assert!(
+        sent.is_some_and(|sent| window.contains(&sent)),
+        "{sent:?} outside {window:?}"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_unacked_duplicate_queries_reject_once() {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
     let venue = unacked_venue(submitted_ms);
     let state = TestServerState::default();
     install_unacked_venue(&state, &venue).await;
@@ -10089,7 +10441,7 @@ async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
     .await;
     let events = apply_unacked_events(&mut engine, &mut rx);
 
-    assert_unacked_rejected(&cache.borrow(), &events, coid, NONCE_EXPIRY_REASON);
+    assert_unacked_rejected(&cache.borrow(), &events, coid);
     let requests = state.info_requests.lock().await;
     assert_eq!(
         requests
@@ -10104,8 +10456,8 @@ async fn test_query_order_unacked_ioc_duplicate_queries_reject_once() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_order_unacked_ioc_acceptance_during_verification_is_not_rejected() {
-    let submitted_ms = realtime_ms() - 50 * HOUR_MS;
+async fn test_query_order_unacked_acceptance_during_verification_is_not_rejected() {
+    let submitted_ms = realtime_ms() - SUBMIT_EXPIRY_MS - SUBMIT_EXPIRY_MARGIN_MS - 1_000;
     let venue = unacked_venue(submitted_ms);
     let state = TestServerState::default();
     install_unacked_venue(&state, &venue).await;
@@ -10287,15 +10639,39 @@ fn make_quote_quantity_limit_order(id: &str, order_side: OrderSide, quantity: &s
 }
 
 fn add_test_perp_instrument_to_cache(cache: &Rc<RefCell<Cache>>) {
+    add_perp_instrument_to_cache(cache, HYPERLIQUID_TEST_INSTRUMENT, "BTC");
+}
+
+fn add_perp_instrument_to_cache(cache: &Rc<RefCell<Cache>>, instrument_id: &str, coin: &str) {
     let ts = UnixNanos::default();
     let instrument = InstrumentAny::CryptoPerpetual(
         CryptoPerpetual::builder()
-            .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
-            .raw_symbol(Symbol::new("BTC"))
+            .instrument_id(InstrumentId::from(instrument_id))
+            .raw_symbol(Symbol::new(coin))
             .base_currency(Currency::BTC())
             .quote_currency(Currency::USD())
             .settlement_currency(Currency::USD())
             .is_inverse(false)
+            .price_precision(2)
+            .size_precision(5)
+            .price_increment(Price::from("0.01"))
+            .size_increment(Quantity::from("0.00001"))
+            .ts_event(ts)
+            .ts_init(ts)
+            .build()
+            .unwrap(),
+    );
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+}
+
+fn add_spot_instrument_to_cache(cache: &Rc<RefCell<Cache>>) {
+    let ts = UnixNanos::default();
+    let instrument = InstrumentAny::CurrencyPair(
+        CurrencyPair::builder()
+            .instrument_id(InstrumentId::from(SPOT_TEST_INSTRUMENT))
+            .raw_symbol(Symbol::new("@1"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
             .price_precision(2)
             .size_precision(5)
             .price_increment(Price::from("0.01"))
